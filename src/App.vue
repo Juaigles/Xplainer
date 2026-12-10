@@ -138,6 +138,7 @@ const loadingModel = ref(false);
 // Empty on first run: refreshSetup() then picks a model that works on this computer.
 const selectedId = ref(stored(STORAGE_KEY, ""));
 const body = ref<HTMLElement>();
+const followingAnswer = ref(true);
 const inputEl = ref<HTMLInputElement>();
 const trail = ref<Level[]>([]);
 /** Text selected inside an answer, offered as a deeper explanation next to the selection. */
@@ -189,6 +190,7 @@ const accounts = ref<string[] | null>(null);
 /** The subscription whose login window was opened: chosen by itself once signed in. */
 const signingIn = ref<string | null>(null);
 const localOpen = ref(false);
+const missingOllamaModel = ref("");
 
 const models = computed<ModelOption[]>(() => [
   // Claude and Codex only where they are installed; a friend without them would only get errors.
@@ -257,12 +259,17 @@ async function refreshSetup() {
   }
   setup.value = found;
   if (onboarding.value) return; // The user is choosing.
-  // Choose a model that works here, free ones first: on first run, or when the chosen one is gone
-  // for good (CLI uninstalled, Ollama model deleted). Ollama merely closed keeps the choice, so it
-  // works again once Ollama starts instead of silently switching to a subscription.
   const id = selectedId.value;
+  const listed = models.value.some((model) => model.id === id);
+  if (id.startsWith("ollama:") && found.ollama_running && !listed) {
+    missingOllamaModel.value = id.slice("ollama:".length);
+    onboarding.value = true;
+    error.value = "";
+    void checkAccounts();
+    return;
+  }
   const unreachable = id.startsWith("ollama:") && !found.ollama_running;
-  if (!id || (!unreachable && !models.value.some((model) => model.id === id))) {
+  if (!id || (!unreachable && !listed)) {
     const first = models.value.find((model) => model.provider === "ollama") ?? models.value[0];
     if (first) selectedId.value = first.id;
   }
@@ -338,6 +345,7 @@ function finishOnboarding(id: string) {
   onboarding.value = false;
   signingIn.value = null;
   localOpen.value = false;
+  missingOllamaModel.value = "";
   store(ONBOARDED_KEY, "true");
 }
 
@@ -553,11 +561,15 @@ function contextLines(windowTitle: string, screen: ScreenContext | null): string
 }
 
 /** The first question as sent, with only the context the settings allow at that moment. */
-function sentFirstQuestion(): string {
-  // The window's text stays on this computer when the setting is off or the window is excluded.
-  const screen = screenContextEnabled.value && !isExcluded(source) ? sourceScreen : null;
-  const context = contextLines(source, screen);
-  sentContext.value = screen ? context : [];
+let omitWindowContext = false;
+let firstModel = "";
+
+function sentFirstQuestion(model: string): string {
+  firstModel ||= model;
+  const allowed = !omitWindowContext && firstModel === model && screenContextEnabled.value && !isExcluded(source);
+  const screen = allowed ? sourceScreen : null;
+  const context = allowed ? contextLines(source, screen) : [];
+  sentContext.value = context;
   contextLabel.value = screen ? [screen.app, hostOf(screen.url)].filter(Boolean).join(" · ") : "";
   return firstPrompt(term.value, context);
 }
@@ -568,7 +580,7 @@ function sentFirstQuestion(): string {
  * never carry it again, and the history file never holds it.
  */
 function askFirstQuestion() {
-  void ask(firstPrompt(term.value, contextLines(source, null)), undefined, sentFirstQuestion);
+  void ask(firstPrompt(term.value, []), undefined, sentFirstQuestion);
 }
 
 function hostOf(url: string): string {
@@ -640,13 +652,13 @@ function cancelCurrent() {
 
 const UNAVAILABLE = "Ese modelo no está disponible (¿está Ollama en marcha?). Elige otro en el desplegable.";
 
-// Bumped by start(): an ask still waiting for the model list then belongs to an old selection.
+// Identifies work (such as saving a note) that belongs to the conversation on screen.
 let generation = 0;
 
-async function chosenModel(): Promise<ModelOption | undefined> {
+async function chosenModel(refresh: boolean): Promise<ModelOption | undefined> {
   const find = () => models.value.find((model) => model.id === selectedId.value);
   // Ollama may have started (or a model been added) after the last check: look again first.
-  if (!find()) await refreshSetup();
+  if (refresh || !find()) await refreshSetup();
   return find();
 }
 
@@ -654,45 +666,57 @@ async function chosenModel(): Promise<ModelOption | undefined> {
  * `sentOnce`: what the model gets this time instead of `content`, which the conversation keeps.
  * Built at the last moment, so a setting changed while the model was being checked counts.
  */
-async function ask(content: string, shown?: string, sentOnce?: () => string) {
-  if (streaming.value) return;
-  const started = generation;
-  const option = await chosenModel();
-  // Before the check below: no other ask may start between it and `streaming = true`.
-  const loading =
-    option !== undefined && isLocalOllama(option) && !(await invoke<boolean>("ollama_loaded", { model: option.model }));
-  if (started !== generation || streaming.value) return;
-  if (!option) {
-    if (ready.value) error.value = UNAVAILABLE; // Otherwise the assistant explains what to do.
-    return;
-  }
+type FirstQuestion = (model: string) => string;
+interface FailedQuestion {
+  content: string;
+  shown?: string;
+  sentOnce?: FirstQuestion;
+}
+const failedQuestion = ref<FailedQuestion | null>(null);
+
+function retryQuestion() {
+  const question = failedQuestion.value;
+  if (question) void ask(question.content, question.shown, question.sentOnce);
+}
+
+async function ask(content: string, shown?: string, sentOnce?: FirstQuestion) {
+  if (streaming.value || !ready.value) return;
+  streaming.value = true;
+  error.value = "";
+  const retrying = failedQuestion.value !== null;
+  failedQuestion.value = null;
   const conversation = history;
-  conversation.push({ role: "user", content });
-  if (shown) chat.value.push({ role: "user", text: shown });
+  if (shown && !retrying) chat.value.push({ role: "user", text: shown });
   chat.value.push({ role: "assistant", text: "" });
   const answer = chat.value[chat.value.length - 1];
   const onText = (delta: string) => {
     answer.text += delta;
   };
-  error.value = "";
-  loadingModel.value = loading;
-  streaming.value = true;
   const request: Request = { id: nextRequestId++, aborted: false, cancel: () => {} };
   current = request;
 
+  let option: ModelOption | undefined;
   try {
-    const messages = [...conversation];
-    if (sentOnce) messages[messages.length - 1] = { role: "user", content: sentOnce() };
+    option = await chosenModel(retrying);
+    if (request.aborted) return;
+    if (!option || !ready.value) throw new Error(UNAVAILABLE);
+    const loading = isLocalOllama(option) && !(await invoke<boolean>("ollama_loaded", { model: option.model }));
+    if (request.aborted) return;
+    loadingModel.value = loading;
+    const messages: Message[] = [...conversation, { role: "user", content: sentOnce ? sentOnce(option.id) : content }];
     const reply = await answerWith(option, messages, onText, request);
     if (request.aborted) return;
     // A CLI may retry a failed stream and repeat or drop chunks; the final text is the clean one.
     answer.text = reply;
-    conversation.push({ role: "assistant", content: reply });
+    conversation.push({ role: "user", content }, { role: "assistant", content: reply });
     recordHistory();
   } catch (e) {
     if (request.aborted) return; // A new selection or Esc cancelled it.
-    conversation.pop(); // Drop the unanswered question so the next request stays valid.
-    error.value = e instanceof Error ? e.message : String(e);
+    chat.value.pop(); // A partial answer cannot be saved or continued.
+    failedQuestion.value = { content, shown, sentOnce };
+    if (ready.value) error.value = e instanceof Error ? e.message : String(e);
+    // The local model may have been removed since the popup last listed it.
+    if (option && isLocalOllama(option) && option.id === selectedId.value) void refreshSetup();
   } finally {
     if (current === request) {
       current = null;
@@ -708,13 +732,16 @@ function interrupt() {
   cancelCurrent();
   current = null;
   streaming.value = false;
+  loadingModel.value = false;
+  failedQuestion.value = null;
+  followingAnswer.value = true;
   error.value = "";
   input.value = "";
   picked.value = null;
   view.value = "chat";
 }
 
-function start(selection: Selection) {
+function start(selection: Selection, withoutContext = false) {
   interrupt();
   trail.value = [];
   history = [];
@@ -723,6 +750,8 @@ function start(selection: Selection) {
   conversationId = Date.now();
   source = selection.window_title;
   sourceScreen = selection.context ?? null;
+  omitWindowContext = withoutContext;
+  firstModel = "";
   sentContext.value = [];
   term.value = selection.text.trim();
   if (!ready.value) {
@@ -738,7 +767,7 @@ function start(selection: Selection) {
 function explainDeeper(text: string) {
   const selected = text.trim();
   // While answering, the level to keep would hold a half answer.
-  if (!selected || streaming.value) return;
+  if (!selected || streaming.value || failedQuestion.value) return;
   if (!term.value) return start({ text: selected, window_title: "" });
   const parent = term.value;
   interrupt();
@@ -825,6 +854,10 @@ function openEntry(entry: HistoryEntry) {
   source = entry.source;
   term.value = entry.term;
   history = [...entry.messages];
+  // Older versions kept the window title inside the first message as well as in local metadata.
+  if (history[0]?.content === firstPrompt(entry.term, contextLines(entry.source, null))) {
+    history[0] = { role: "user", content: firstPrompt(entry.term, []) };
+  }
   // The first message is the hidden prompt with the selection; quick follow-ups show their label.
   chat.value = entry.messages.slice(1).map((message) => ({
     role: message.role,
@@ -911,7 +944,7 @@ function onBodyMouseup() {
   const selection = window.getSelection();
   const text = selection?.toString().trim() ?? "";
   const inAnswer = selection?.anchorNode?.parentElement?.closest(".answer");
-  if (!selection || !body.value || !text || text.length > 80 || !inAnswer || streaming.value) {
+  if (!selection || !body.value || !text || text.length > 80 || !inAnswer || streaming.value || failedQuestion.value) {
     picked.value = null;
     return;
   }
@@ -926,22 +959,17 @@ function onBodyMouseup() {
 
 // Setup just finished: explain what was selected meanwhile.
 watch(ready, (now, before) => {
-  if (!before && now && term.value && chat.value.length === 0) {
-    askFirstQuestion();
-  }
+  if (before || !now) return;
+  if (failedQuestion.value) retryQuestion();
+  else if (term.value && chat.value.length === 0) askFirstQuestion();
 });
 
-async function submit() {
+function submit() {
   const text = input.value.trim();
-  if (!text) return;
-  if (!(await chosenModel())) {
-    error.value = UNAVAILABLE; // Keep the typed text so it can be sent after choosing a model.
-    return;
-  }
+  if (!text || streaming.value || failedQuestion.value || !ready.value) return;
   input.value = "";
   if (history.length === 0) {
     term.value = text;
-    source = "";
     sentContext.value = [];
     conversationId = Date.now();
     void ask(firstPrompt(text, []));
@@ -955,11 +983,19 @@ function close() {
   void getCurrentWindow().hide();
 }
 
-watch(
-  [chat, error],
-  () => nextTick(() => body.value?.scrollTo({ top: body.value.scrollHeight })),
-  { deep: true },
-);
+function trackReadingPosition() {
+  const panel = body.value;
+  if (panel && view.value === "chat") followingAnswer.value = panel.scrollHeight - panel.clientHeight - panel.scrollTop <= 8;
+}
+
+function scrollToEnd() {
+  followingAnswer.value = true;
+  body.value?.scrollTo({ top: body.value.scrollHeight });
+}
+
+watch([chat, error, streaming, view], () => {
+  if (followingAnswer.value && view.value === "chat") scrollToEnd();
+}, { deep: true, flush: "post" });
 
 function onKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") close();
@@ -1085,10 +1121,10 @@ onUnmounted(() => {
     <details v-if="sentContext.length && !trail.length" v-show="view === 'chat'" class="context">
       <summary>Contexto: {{ contextLabel || "ventana" }}</summary>
       <pre>{{ sentContext.join("\n") }}</pre>
-      <button class="outline" @click="start({ text: term, window_title: source })">Repetir sin contexto</button>
+      <button class="outline" @click="start({ text: term, window_title: source }, true)">Repetir sin contexto</button>
     </details>
 
-    <section v-show="view === 'chat'" ref="body" class="body" @mouseup="onBodyMouseup">
+    <section v-show="view === 'chat'" ref="body" class="body" @mouseup="onBodyMouseup" @scroll="trackReadingPosition">
       <button
         v-if="picked"
         class="deeper"
@@ -1100,7 +1136,8 @@ onUnmounted(() => {
       </button>
 
       <div v-if="onboarding" class="setup">
-        <p>
+        <p v-if="missingOllamaModel">Tu modelo de Ollama «{{ missingOllamaModel }}» ya no está disponible. Elige con qué IA continuar.</p>
+        <p v-else>
           ¡Hola! Elige con qué IA quieres que Xplainer te explique las cosas. Se acordará de tu elección; puedes
           cambiarla cuando quieras en ⚙.
         </p>
@@ -1156,7 +1193,8 @@ onUnmounted(() => {
         </template>
       </div>
       <p v-else-if="!term && !onboarding" class="notice">
-        Selecciona un texto en cualquier app y pulsa {{ explainKey }}, o escribe abajo qué quieres que te explique.
+        <template v-if="source">No he podido leer una selección. Pega o escribe abajo el texto que quieres explicar.</template>
+        <template v-else>Selecciona un texto en cualquier app y pulsa {{ explainKey }}, o escribe abajo qué quieres que te explique.</template>
         <template v-if="shortcuts.snip">
           Si el texto no se puede seleccionar (en una imagen, un vídeo…), pulsa {{ shortcuts.snip }} y recórtalo.
         </template>
@@ -1175,6 +1213,7 @@ onUnmounted(() => {
       </template>
 
       <p v-if="error" class="error">{{ error }}</p>
+      <button v-if="failedQuestion && ready" class="outline" @click="retryQuestion">Reintentar</button>
 
       <div v-if="rephrasings.length" class="rephrasings">
         <button v-for="option in rephrasings" :key="option.label" @click="ask(option.prompt, option.label)">
@@ -1192,14 +1231,15 @@ onUnmounted(() => {
       </div>
     </section>
 
+    <button v-if="view === 'chat' && !followingAnswer" class="outline jump" @click="scrollToEnd">Ir al final ↓</button>
     <form v-show="view === 'chat'" @submit.prevent="submit">
       <input
         ref="inputEl"
         v-model="input"
-        :disabled="!ready"
+        :disabled="!ready || !!failedQuestion"
         :placeholder="term ? 'Pregunta lo que no entiendas…' : '¿Qué quieres que te explique?'"
       />
-      <button :disabled="!input.trim() || streaming || !ready">Enviar</button>
+      <button :disabled="!input.trim() || streaming || !ready || !!failedQuestion">Enviar</button>
     </form>
   </main>
 </template>
@@ -1451,6 +1491,9 @@ header {
   flex: 1;
   overflow-y: auto;
   padding: 12px 14px;
+}
+.jump {
+  align-self: center;
 }
 
 .deeper {

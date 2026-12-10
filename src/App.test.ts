@@ -201,6 +201,21 @@ describe("models and first run", () => {
     expect(localStorage.getItem("xplainer.model")).toBe("ollama:qwen3:4b-instruct");
     expect(app.find(".setup").exists()).toBe(false); // Claude is still usable.
   });
+
+  it.each(["Claude", "Gratis, en tu ordenador"])("waits for an explicit %s choice after a local model disappears", async (name) => {
+    localStorage.setItem("xplainer.model", "ollama:removed");
+    backend.setup.ollama_models = ["remote:cloud"];
+    const app = await open();
+    await explain("TCP");
+    expect(app.text()).toContain("Tu modelo de Ollama «removed» ya no está disponible");
+    expect(localStorage.getItem("xplainer.model")).toBe("ollama:removed");
+    expect(backend.calls.some((call) => call.cmd.startsWith("ask_"))).toBe(false);
+    await app.findAll(".choices li").find((item) => item.find("strong").text() === name)!.find("button").trigger("click");
+    if (name !== "Claude") await buttonNamed(app, "Descargar modelo").trigger("click");
+    await settle();
+    expect(calls(name === "Claude" ? "ask_claude_code" : "ask_ollama")).toHaveLength(1);
+    expect(lastPrompt()).toContain("<seleccion>\nTCP\n</seleccion>");
+  });
 });
 
 describe("first-run choice", () => {
@@ -452,7 +467,7 @@ describe("explaining", () => {
     const ask = calls("ask_claude_code")[0];
     expect(ask.args.prompt).toContain("<seleccion>\nTypeError: Cannot read properties of undefined\n</seleccion>");
     expect(ask.args.prompt).toContain("<contexto>\nVentana: DevTools\n</contexto>");
-    expect(app.find(".context").exists()).toBe(false); // Only the title: nothing new to check.
+    expect(app.find(".context pre").text()).toBe("Ventana: DevTools");
     for (const kind of ["Si es un término", "Si es una frase o un párrafo", "Si es código", "Si es un mensaje de error"]) {
       expect(ask.args.system).toContain(kind);
     }
@@ -487,7 +502,7 @@ describe("explaining", () => {
     await settle();
     expect(calls("ask_claude_code")).toHaveLength(2);
     expect(lastPrompt()).toBe(
-      "Explícame esto:\n<seleccion>\nNegotiations\n</seleccion>\n<contexto>\nVentana: Negotiations | F-AIR - Google Chrome\n</contexto>",
+      "Explícame esto:\n<seleccion>\nNegotiations\n</seleccion>",
     );
     expect(app.find(".context").exists()).toBe(false);
   });
@@ -498,6 +513,7 @@ describe("explaining", () => {
     expect(calls("set_screen_context").map((call) => call.args.enabled)).toEqual([true]);
     await explain("transferencia", "BBVA - Google Chrome", PAGE);
     await settle();
+    expect(lastPrompt()).not.toContain("BBVA");
     expect(lastPrompt()).not.toContain("Texto de alrededor");
     expect(lastPrompt()).not.toContain("eds.example.com");
 
@@ -508,6 +524,7 @@ describe("explaining", () => {
     expect(localStorage.getItem("xplainer.screenContext")).toBe("false");
     await explain("Negotiations", "Negotiations | F-AIR - Google Chrome", PAGE);
     await settle();
+    expect(lastPrompt()).not.toContain("F-AIR");
     expect(lastPrompt()).not.toContain("Texto de alrededor");
     expect(app.find(".context").exists()).toBe(false);
   });
@@ -522,7 +539,8 @@ describe("explaining", () => {
     await buttonNamed(app, "¿Pregunta uno?").trigger("click");
     await vi.waitFor(() => expect(calls("ask_claude_code")).toHaveLength(2));
     const followUp = lastPrompt();
-    expect(followUp).toContain("<seleccion>\nNegotiations\n</seleccion>\n<contexto>\nVentana: Negotiations | F-AIR - Google Chrome");
+    expect(followUp).toContain("<seleccion>\nNegotiations\n</seleccion>");
+    expect(followUp).not.toContain("F-AIR");
     expect(followUp).not.toContain("Track contract negotiations");
     expect(followUp).not.toContain("eds.example.com");
     await vi.waitFor(() => expect(backend.history).toContain("¿Pregunta uno?"));
@@ -558,7 +576,7 @@ describe("explaining", () => {
     await app.find("select.model").trigger("focus");
     await vi.waitFor(() => expect(calls("ask_ollama")).toHaveLength(1));
     expect(lastPrompt()).toBe(
-      "Explícame esto:\n<seleccion>\nNegotiations\n</seleccion>\n<contexto>\nVentana: Negotiations | F-AIR - Google Chrome\n</contexto>",
+      "Explícame esto:\n<seleccion>\nNegotiations\n</seleccion>",
     );
   });
 
@@ -638,6 +656,87 @@ describe("explaining", () => {
     await flushPromises();
     expect(app.find(".answer").text()).toBe("TCP es un protocolo fiable.");
     expect(app.findAll(".suggestions button").map((button) => button.text())).toEqual(["¿Y UDP?"]);
+  });
+
+  it("keeps a failed follow-up when its local model was removed during the conversation", async () => {
+    const app = await open();
+    await explain("TCP");
+    await settle();
+    backend.setup.ollama_models = [];
+    backend.answer = async () => { throw new Error("model not found"); };
+    await buttonNamed(app, "Más simple").trigger("click");
+    await vi.waitFor(() => expect(app.text()).toContain("ya no está disponible"));
+    expect(calls("ask_claude_code")).toHaveLength(0);
+    backend.answer = async (prompt) => answerTo(prompt);
+    await app.findAll(".choices li").find((item) => item.find("strong").text() === "Claude")!.find("button").trigger("click");
+    await settle();
+    expect(lastPrompt()).toContain("TCP");
+    expect(lastPrompt()).toContain("Explícamelo de forma más simple");
+    expect(calls("ask_claude_code")).toHaveLength(1);
+    expect(app.findAll(".question")).toHaveLength(1);
+  });
+
+  it("keeps exclusions when the user types after an unreadable selection", async () => {
+    const app = await open();
+    await explain("", "BBVA - cuenta privada");
+    expect(app.text()).toContain("Pega o escribe");
+    await app.find("form input").setValue("transferencia");
+    await app.find("form").trigger("submit");
+    await settle();
+    expect(lastPrompt()).toContain("<seleccion>\ntransferencia\n</seleccion>");
+    expect(lastPrompt()).not.toContain("BBVA");
+    expect(calls("write_history")).toHaveLength(0);
+  });
+
+  it("retries the same selection on another model, then retries a follow-up exactly once", async () => {
+    const app = await open();
+    backend.answer = async () => { throw new Error("Conexión interrumpida"); };
+    await explain("TCP", "Ventana privada");
+    await settle();
+    expect(app.find("form input").attributes("disabled")).toBeDefined();
+    await app.find("select.model").setValue("claude");
+    backend.answer = async (prompt) => answerTo(prompt);
+    await buttonNamed(app, "Reintentar").trigger("click");
+    await settle();
+    expect(lastPrompt()).toContain("<seleccion>\nTCP\n</seleccion>");
+    expect(lastPrompt()).not.toContain("Ventana privada");
+    expect(app.find(".error").exists()).toBe(false);
+    const saved = backend.history;
+    backend.answer = async () => { throw new Error("Sin conexión"); };
+    await buttonNamed(app, "Más simple").trigger("click");
+    await flushPromises();
+    expect(backend.history).toEqual(saved);
+    backend.answer = async (prompt) => answerTo(prompt);
+    await buttonNamed(app, "Reintentar").trigger("click");
+    await settle();
+    expect(app.findAll(".question").map((item) => item.text())).toEqual(["Más simple"]);
+    expect(JSON.parse(backend.history as string)[0].messages.map((msg: {role: string}) => msg.role))
+      .toEqual(["user", "assistant", "user", "assistant"]);
+  });
+
+  it("keeps the reading position between chunks until the reader returns to the end", async () => {
+    backend.answer = () => new Promise(() => {});
+    const app = await open();
+    await explain("TCP");
+    const panel = app.find<HTMLElement>(".body");
+    Object.defineProperties(panel.element, { scrollHeight: { value: 800 }, clientHeight: { value: 300 } });
+    const scroll = vi.spyOn(panel.element, "scrollTo");
+    const stream = calls("ask_ollama")[0].args.onText as { onmessage(text: string): void };
+    stream.onmessage("Primero");
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledWith({ top: 800 });
+    scroll.mockClear();
+    panel.element.scrollTop = 100;
+    await panel.trigger("scroll");
+    stream.onmessage(" y después");
+    await flushPromises();
+    expect(scroll).not.toHaveBeenCalled();
+    await buttonNamed(app, "Ir al final ↓").trigger("click");
+    expect(scroll).toHaveBeenCalledWith({ top: 800 });
+    scroll.mockClear();
+    stream.onmessage(" el último fragmento");
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledTimes(1);
   });
 
   it("cancels the answer in flight when a new selection arrives", async () => {
@@ -815,6 +914,23 @@ describe("history", () => {
       "La explicación de cómo Vue detecta cambios.",
       "Versión simple.",
     ]);
+  });
+
+  it("drops legacy window metadata when continuing a saved conversation", async () => {
+    localStorage.setItem("xplainer.model", "claude");
+    backend.history = JSON.stringify([{ id: 1, term: "TCP", source: "Archivo <privado>", date: "2026-11-07",
+      messages: [
+        { role: "user", content: "Explícame esto:\n<seleccion>\nTCP\n</seleccion>\n<contexto>\nVentana: Archivo ‹privado›\n</contexto>" },
+        { role: "assistant", content: "Un protocolo de red." },
+      ],
+    }]);
+    const app = await open();
+    await app.find('header button[title="Historial"]').trigger("click");
+    await app.find(".entry").trigger("click");
+    await buttonNamed(app, "Más simple").trigger("click");
+    await settle();
+    expect(lastPrompt()).not.toContain("Archivo");
+    expect(lastPrompt()).toContain("Un protocolo de red.");
   });
 
   it("deletes one entry, and everything only after a second click", async () => {

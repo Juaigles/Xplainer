@@ -38,9 +38,8 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-                KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LWIN,
-                VK_MENU, VK_RWIN, VK_SHIFT,
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
                 GetForegroundWindow, GetWindowTextW, MessageBoxW, MB_ICONERROR, MB_OK,
@@ -70,7 +69,7 @@ const STARTUP_LABEL: &str = "Iniciar con Windows";
 #[cfg(target_os = "linux")]
 const STARTUP_LABEL: &str = "Iniciar con la sesión";
 
-/// Two overlapping captures would race on the clipboard and could lose the user's copied text.
+/// Only one selection capture may open the popup at a time.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// Numbers each Win+Shift+Z. A snip still waiting gives up when a newer one starts, so pressing
 /// it again after cancelling a snip (Esc) works at once.
@@ -1028,28 +1027,10 @@ fn note_name(title: &str) -> String {
 }
 
 #[cfg(windows)]
-fn foreground_window_title() -> String {
+fn window_title(window: windows::Win32::Foundation::HWND) -> String {
     let mut buffer = [0u16; 512];
-    let len = unsafe { GetWindowTextW(GetForegroundWindow(), &mut buffer) };
+    let len = unsafe { GetWindowTextW(window, &mut buffer) };
     String::from_utf16_lossy(&buffer[..len.max(0) as usize])
-}
-
-/// The user is still holding the shortcut keys; a Ctrl+C sent now would arrive as Win+Alt+Ctrl+C.
-/// Returns false if they are still held after the deadline.
-#[cfg(windows)]
-fn wait_for_modifiers_release() -> bool {
-    let modifiers = [VK_LWIN, VK_RWIN, VK_MENU, VK_SHIFT, VK_CONTROL];
-    let deadline = Instant::now() + Duration::from_millis(3000);
-    while Instant::now() < deadline {
-        let any_down = modifiers
-            .iter()
-            .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0);
-        if !any_down {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    false
 }
 
 #[cfg(windows)]
@@ -1066,53 +1047,14 @@ fn key_input(key: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-#[cfg(windows)]
-fn send_ctrl_c() {
-    let inputs = [
-        key_input(VK_CONTROL, false),
-        key_input(VK_C, false),
-        key_input(VK_C, true),
-        key_input(VK_CONTROL, true),
-    ];
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-}
-
 /// The shortcut swallows the X, so if Alt is released first the source app sees Alt pressed
-/// alone and opens its menu, which would eat our Ctrl+C. Tapping an unassigned key while Alt
+/// alone and opens its menu. Tapping an unassigned key while Alt
 /// is still held prevents that (the "menu mask" trick AutoHotkey uses).
 #[cfg(windows)]
 fn mask_alt_menu() {
     let unassigned = VIRTUAL_KEY(0xE8);
     let inputs = [key_input(unassigned, false), key_input(unassigned, true)];
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-}
-
-/// Windows has no universal "read the selection" API, so we copy it with a simulated
-/// Ctrl+C and then put the previous clipboard text back.
-#[cfg(windows)]
-fn capture_selection() -> String {
-    let Ok(mut clipboard) = arboard::Clipboard::new() else {
-        return String::new();
-    };
-    let previous = clipboard.get_text().ok();
-    let sequence_before = unsafe { GetClipboardSequenceNumber() };
-
-    send_ctrl_c();
-
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while unsafe { GetClipboardSequenceNumber() } == sequence_before {
-        if Instant::now() > deadline {
-            return String::new(); // Nothing was copied: no selection, clipboard untouched.
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::sleep(Duration::from_millis(30)); // Let the source app finish writing all formats.
-
-    let text = clipboard.get_text().unwrap_or_default();
-    if let Some(previous) = previous {
-        let _ = clipboard.set_text(previous);
-    }
-    text
 }
 
 fn show_popup_near_cursor(app: &AppHandle) {
@@ -1139,22 +1081,16 @@ fn show_popup_near_cursor(app: &AppHandle) {
 #[cfg(windows)]
 fn explain_selection(app: &AppHandle) {
     mask_alt_menu();
-    let window_title = foreground_window_title();
-    let in_popup = popup_is_foreground(app);
-    // Read while the selection is copied, before the popup takes the focus.
-    let pending = if in_popup { None } else { screen_context::start(unsafe { GetForegroundWindow() }) };
-    // Keys still held: don't inject anything; the popup opens empty so the user can type the term.
-    let text = if wait_for_modifiers_release() {
-        capture_selection()
-    } else {
-        String::new()
-    };
-    if in_popup {
-        // A word selected in an answer: explain it one level deeper, without moving the popup.
-        let _ = app.emit("explain-deeper", Selection { text, window_title, context: None });
+    let window = unsafe { GetForegroundWindow() };
+    if popup_is_foreground(app) {
+        let _ = app.emit("explain-deeper", Selection { text: String::new(), window_title: String::new(), context: None });
         return;
     }
-    let context = pending.and_then(|pending| pending.finish());
+    let window_title = window_title(window);
+    let (text, context) = screen_context::capture(window);
+    if unsafe { GetForegroundWindow() } != window {
+        return;
+    }
     let _ = app.emit("explain", Selection { text, window_title, context });
     show_popup_near_cursor(app);
 }
@@ -1224,7 +1160,7 @@ fn rows(mut lines: Vec<(f32, f32, f32, String)>) -> String {
 
 #[cfg(windows)]
 fn explain_snip(app: &AppHandle, snip: u64) {
-    let window_title = foreground_window_title();
+    let window_title = window_title(unsafe { GetForegroundWindow() });
     let Some(image) = snip_screen(snip) else {
         return;
     };

@@ -39,6 +39,7 @@ Xplainer stays out of the way in the tray. Select the text, press <kbd>Alt</kbd>
 - **Knows where you are.** A single word is ambiguous: *Negotiations* on a data platform is not haggling over a car. Xplainer reads the app, the page address and the lines around your selection to pick the right meaning, and shows you exactly what it sent.
 - **Text you can't select, too.** Press <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>, snip part of the screen (an image, a video, a locked PDF) and Xplainer reads it with the OCR built into Windows. Windows only.
 - **Change the level in one click.** *Más simple*, *Más técnico* and *Otro significado* rephrase the last answer without typing.
+- **Read at your own pace.** Scroll up during an answer to reread it, then use *Ir al final* to follow new text again. If a request fails, *Reintentar* repeats the question with the selected model and keeps the completed turns.
 - **Go deeper without losing your place.** Select a word inside an answer to explain it as a new level. A trail (`TCP › handshake › SYN`) takes you back to any level.
 - **Suggested follow-ups.** Every answer ends with three questions you can ask with one click, or type your own.
 - **Save it as a note.** Export the conversation as a Markdown file to any folder, such as an Obsidian vault.
@@ -84,6 +85,7 @@ Coming from *Xplanator* (0.2.0)? The app was renamed and now has a new identifie
 ## Choose a model
 
 Pick the model in the popup's dropdown. It only lists the ones that work on your computer and remembers your choice.
+If your selected local model is removed, Xplainer keeps your text and asks you to choose how to continue. You can use another local model, download the recommended one or choose a subscription.
 
 | Model | Cost | What you need |
 | --- | --- | --- |
@@ -113,8 +115,8 @@ Launching Xplainer again from the Start menu just opens the popup of the copy al
 
 ## How it works
 
-1. A global shortcut waits for you to release the keys, simulates <kbd>Ctrl</kbd>+<kbd>C</kbd>, reads the clipboard and puts your previous clipboard text back.
-2. Meanwhile, Windows UI Automation reads what surrounds the selection in the source window ([`src-tauri/src/screen_context.rs`](src-tauri/src/screen_context.rs)).
+1. On Windows, the shortcut reads the selection from the focused control through UI Automation. Your clipboard stays intact.
+2. With window context enabled, Xplainer also reads the surrounding text in the source document for the first question. Turning context off, excluding the window or choosing *Repetir sin contexto* omits the window title as well. [Windows capture](src-tauri/src/screen_context.rs)
 3. The popup sends the text and that context to the chosen model with a teaching prompt, and streams the answer as it arrives.
 4. The conversation is kept as plain text, so you can switch models halfway through.
 
@@ -150,8 +152,7 @@ Close the installed Xplainer before running a development build: both use the sa
   - Without that, on X11 Xplainer uses the primary selection, which may be an older selection; on GNOME Wayland it may get no text and the popup opens empty for you to type. When an app does say that nothing is selected, the primary selection is never sent.
   - The history's exclusion list needs the window title, which also comes from the accessibility bus.
 - While Xplainer runs, <kbd>Alt</kbd>+<kbd>X</kbd> no longer reaches other apps; in Word and Outlook it normally converts a Unicode code into its character.
-- In a terminal with nothing selected, the simulated <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts the running process.
-- Only plain text is restored to the clipboard: rich text comes back without formatting, and files or images copied before are lost.
+- On Windows, if an app cannot expose its selection through accessibility, the popup opens for you to type or paste. You can also use the screen snip shortcut.
 - The OCR can confuse similar characters (`l` and `I`) or drop lone symbols in code.
 - Codex always reads your global `~/.codex/AGENTS.md`; it has no option to skip it.
 

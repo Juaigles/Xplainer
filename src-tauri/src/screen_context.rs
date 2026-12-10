@@ -25,7 +25,7 @@ use windows::{
         UI::{
             Accessibility::*,
             WindowsAndMessaging::{
-                GetAncestor, GetClassNameW, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+                GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
             },
         },
     },
@@ -68,20 +68,28 @@ pub struct ScreenContext {
     pub around: String,
 }
 
-/// A read started when the shortcut was pressed; it runs while the selection is copied.
+/// A bounded accessibility read started when the shortcut was pressed.
 pub struct Pending<T> {
     started: Instant,
     result: Receiver<Option<T>>,
 }
 
-/// Starts reading `window`, the one the text was selected in, on its own thread.
+/// Deliver the selection even when the optional, slower context read times out.
 #[cfg(windows)]
-pub fn start(window: HWND) -> Option<Pending<ScreenContext>> {
-    if !ENABLED.load(Ordering::SeqCst) {
-        return None;
-    }
+pub fn capture(window: HWND) -> (String, Option<ScreenContext>) {
+    let with_context = ENABLED.load(Ordering::SeqCst);
+    let (selected, result) = mpsc::channel();
     let raw = window.0 as isize; // A window handle is just a number, but HWND is not Send.
-    spawn_read(move || read(HWND(raw as *mut c_void)))
+    let context = spawn_read(move || unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return None;
+        }
+        let context = read_with_com(HWND(raw as *mut c_void), selected, with_context);
+        CoUninitialize();
+        context
+    })
+    .and_then(Pending::finish);
+    (result.try_recv().unwrap_or_default(), context)
 }
 
 /// Starts reading the active window on its own thread: its title and selection always (the
@@ -114,17 +122,7 @@ impl<T> Pending<T> {
 }
 
 #[cfg(windows)]
-fn read(window: HWND) -> Option<ScreenContext> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let context = read_with_com(window);
-        CoUninitialize();
-        context
-    }
-}
-
-#[cfg(windows)]
-unsafe fn read_with_com(window: HWND) -> Option<ScreenContext> {
+unsafe fn read_with_com(window: HWND, selected: mpsc::Sender<String>, with_context: bool) -> Option<ScreenContext> {
     unsafe {
         let deadline = Instant::now() + TIMEOUT;
         let mut pid = 0u32;
@@ -142,19 +140,30 @@ unsafe fn read_with_com(window: HWND) -> Option<ScreenContext> {
         // Chromium (Chrome, Edge, Electron apps such as VS Code) builds its accessibility tree
         // only when a client first asks, and that first answer is an empty pane: ask once more.
         let mut tries = if is_chromium(window) { 2 } else { 1 };
-        let (focused, hovered, document) = loop {
+        let (focused, range, selection) = loop {
+            if GetForegroundWindow() != window {
+                return None;
+            }
             let focused = automation.GetFocusedElement().ok().filter(own);
-            // The cursor counts only over that same window: one browser shows many windows.
-            let over_window = GetAncestor(WindowFromPoint(cursor), GA_ROOT) == window;
-            let hovered = if over_window { automation.ElementFromPoint(cursor).ok().filter(own) } else { None };
-            // Only what is inside a page or document: never the browser's own address bar or tabs.
-            let document = focused.as_ref().and_then(|element| document_of(&walker, element));
+            let found = focused.as_ref().and_then(|element| selected_text(&walker, element, window, pid, deadline));
+            if let Some((range, selection)) = found {
+                break (focused, range, selection);
+            }
             tries -= 1;
-            if document.is_some() || tries == 0 || Instant::now() + CHROMIUM_WAKE_UP > deadline {
-                break (focused, hovered, document);
+            if tries == 0 || Instant::now() + CHROMIUM_WAKE_UP > deadline {
+                return None;
             }
             thread::sleep(CHROMIUM_WAKE_UP);
         };
+        if GetForegroundWindow() != window {
+            return None;
+        }
+        let excerpt: String = selection.chars().take(MAX_CHARS).collect();
+        selected.send(selection).ok()?;
+        if !with_context {
+            return None;
+        }
+        let document = focused.as_ref().and_then(|element| document_of(&walker, element));
         let url = document
             .as_ref()
             .and_then(|document| document.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok())
@@ -162,13 +171,16 @@ unsafe fn read_with_com(window: HWND) -> Option<ScreenContext> {
             .and_then(|value| page_address(&value))
             .unwrap_or_default();
 
-        let mut around = match (&focused, &document) {
-            (Some(element), Some(_)) => text_around_selection(&walker, element).unwrap_or_default(),
-            _ => String::new(),
+        let mut around = if document.is_some() {
+            text_around_selection(&range, &excerpt).unwrap_or_default()
+        } else {
+            String::new()
         };
         if around.is_empty() {
             // No text with a selection (a table, a list, a custom control): what the elements
             // near the cursor are called, inside the page only, so browser tabs never leak.
+            let over_window = GetAncestor(WindowFromPoint(cursor), GA_ROOT) == window;
+            let hovered = if over_window { automation.ElementFromPoint(cursor).ok().filter(own) } else { None };
             if let Some(start) = hovered.as_ref().or(focused.as_ref()) {
                 around = names_near(&automation, &walker, start, deadline).unwrap_or_default();
             }
@@ -210,42 +222,115 @@ fn document_of(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement)
     None
 }
 
-/// The selection with a few lines before and after, from the closest element that exposes text.
+/// Ask the focused control or its closest text provider, stopping at this window's boundary.
 #[cfg(windows)]
-fn text_around_selection(walker: &IUIAutomationTreeWalker, focused: &IUIAutomationElement) -> Option<String> {
+fn selected_text(
+    walker: &IUIAutomationTreeWalker,
+    focused: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    deadline: Instant,
+) -> Option<(IUIAutomationTextRange, String)> {
     unsafe {
         let mut element = focused.clone();
-        let mut pattern = None;
         for _ in 0..40 {
-            if let Ok(found) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
-                pattern = Some(found);
-                break;
+            if Instant::now() >= deadline
+                || element.CurrentProcessId().ok()? as u32 != pid
+                || element.CurrentIsPassword().ok()?.as_bool()
+            {
+                return None;
             }
-            if is_document(&element) {
-                return None; // Above the document is the app's own frame.
+            if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                let ranges = pattern.GetSelection().ok()?;
+                let mut first = None;
+                let mut parts = Vec::new();
+                for i in 0..ranges.Length().ok()? {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    let range = ranges.GetElement(i).ok()?;
+                    let part = range.GetText(-1).ok()?.to_string();
+                    if !part.is_empty() {
+                        first.get_or_insert(range);
+                        parts.push(part);
+                    }
+                }
+                return Some((first?, parts.join("\n")));
+            }
+            if is_document(&element) || element.CurrentNativeWindowHandle().ok() == Some(window) {
+                return None;
             }
             element = walker.GetParentElement(&element).ok()?;
         }
-        let pattern = pattern?;
-        let selections = pattern.GetSelection().ok()?;
-        if selections.Length().ok()? == 0 {
-            return None;
-        }
-        let selection = selections.GetElement(0).ok()?;
-        let selected = text(selection.GetText(MAX_CHARS as i32));
-        if selected.trim().is_empty() {
-            return None; // Just a caret.
-        }
+        None
+    }
+}
+
+#[cfg(windows)]
+fn text_around_selection(selection: &IUIAutomationTextRange, selected: &str) -> Option<String> {
+    unsafe {
         let before = selection.Clone().ok()?;
-        before.MoveEndpointByRange(TextPatternRangeEndpoint_End, &selection, TextPatternRangeEndpoint_Start).ok()?;
+        before.MoveEndpointByRange(TextPatternRangeEndpoint_End, selection, TextPatternRangeEndpoint_Start).ok()?;
         let _ = before.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Line, -LINES_AROUND);
         let after = selection.Clone().ok()?;
-        after.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &selection, TextPatternRangeEndpoint_End).ok()?;
+        after.MoveEndpointByRange(TextPatternRangeEndpoint_Start, selection, TextPatternRangeEndpoint_End).ok()?;
         let _ = after.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Line, LINES_AROUND);
         // An app without lines may move to the start of the document: keep the end of `before`.
         let before = text(before.GetText(20 * MAX_CHARS as i32));
         let after = text(after.GetText(MAX_CHARS as i32));
-        Some(clean_around(&before, &selected, &after))
+        Some(clean_around(&before, selected, &after))
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn reads_a_windows_edit_selection_and_ignores_a_caret() {
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, SendMessageW, MSG,
+                PM_REMOVE, WS_POPUP,
+            },
+        },
+    };
+
+    // A real, hidden Win32 edit control. Pump its messages while UI Automation queries it
+    // from another thread, as it would query the application the user is reading.
+    unsafe {
+        let window = CreateWindowExW(Default::default(), w!("EDIT"), w!("UDP and TCP"), WS_POPUP,
+            0, 0, 300, 30, None, None, None, None).unwrap();
+        let raw = window.0 as isize;
+        let mut results = Vec::new();
+        for end in [11, 8] {
+            const EM_SETSEL: u32 = 0x00b1;
+            SendMessageW(window, EM_SETSEL, Some(WPARAM(8)), Some(LPARAM(end)));
+            let worker = thread::spawn(move || {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+                let result = (|| {
+                    let window = HWND(raw as *mut c_void);
+                    let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+                    let element = automation.ElementFromHandle(window).ok()?;
+                    selected_text(&automation.ControlViewWalker().ok()?, &element, window, std::process::id(),
+                        Instant::now() + TIMEOUT).map(|(_, text)| text)
+                })();
+                CoUninitialize();
+                result
+            });
+            let mut msg = MSG::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !worker.is_finished() {
+                assert!(Instant::now() < deadline, "UI Automation timed out reading the test control");
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            results.push(worker.join().unwrap());
+        }
+        DestroyWindow(window).unwrap();
+        assert_eq!(results, [Some("TCP".into()), None]);
     }
 }
 

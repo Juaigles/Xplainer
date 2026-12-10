@@ -47,6 +47,7 @@ Los datos de `src-tauri/tests/fixtures` son salidas reales de `claude -p`, `code
 - **A1.** Sin modelo guardado se elige el modelo local gratuito, y Claude y Codex solo aparecen si están instalados. Test de frontend: "picks the free local model when none is chosen…".
 - **A2.** Sin ningún modelo aparece el asistente, no se pregunta a nadie y, cuando hay modelo, la selección pendiente se explica con su pista de ventana. Test de frontend: "shows the assistant when no model works…".
 - **A3.** Con Ollama cerrado se conserva el modelo elegido. Test de frontend: "keeps a chosen Ollama model while Ollama is closed".
+- Si se elimina el modelo local, la selección espera una elección explícita, incluso cuando hay un modelo de nube disponible. Test de frontend: "waits for an explicit … choice after a local model disappears".
 - **A4.** El modelo recomendado depende de la RAM. Test: "the_recommended_model_fits_the_memory".
 - **A5.** Instalar y abrir Ollama y descargar el modelo con barra de progreso. A mano, en un equipo sin Ollama.
 - **A5b.** En Windows con winget, «Instalar Ollama» lo instala sin salir de la app y el modelo se descarga solo; si winget falla, se ofrece la descarga oficial. Tests de frontend: "installs Ollama with winget and then downloads the model by itself", "offers the official download when winget fails". La instalación real, a mano en un equipo sin Ollama.
@@ -56,6 +57,8 @@ Los datos de `src-tauri/tests/fixtures` son salidas reales de `claude -p`, `code
 - **E2.** Que el modelo respete cada estructura es comportamiento del modelo: se comprobó con llamadas reales a Haiku (término, párrafo, código y error), no con un test fijo.
 - **E3.** Las preguntas sugeridas se muestran y repreguntan con toda la conversación. Test de frontend: "asks a suggested question with the whole conversation".
 - **E4.** El texto aparece según llega y al final se sustituye por la respuesta limpia; los trozos que llegan tarde se ignoran. Test de frontend: "shows the text as it streams in, then the clean final answer, and ignores late chunks".
+- Si falla la primera explicación o una repregunta, «Reintentar» conserva los turnos completos. Se puede cambiar de modelo. Test de frontend: "retries the same selection on another model, then retries a follow-up exactly once".
+- Al subir durante una respuesta se mantiene la posición hasta pulsar «Ir al final» o volver abajo. Test de frontend: "keeps the reading position between chunks until the reader returns to the end".
 
 ### 3 · Más simple, Más técnico, Otro significado
 - **R1.** Los botones aparecen bajo la última respuesta, mandan la instrucción completa y muestran solo su nombre; "Otro significado" solo con textos cortos. Test de frontend: "offers simpler and more technical versions…".
@@ -93,7 +96,7 @@ Los datos de `src-tauri/tests/fixtures` son salidas reales de `claude -p`, `code
 ### 11 · Contexto de la ventana
 - **W1.** La primera pregunta lleva un bloque `<contexto>` con la app, la ventana, la página y el texto de alrededor; «Contexto» muestra lo enviado y "Repetir sin contexto" pregunta otra vez sin él. Test de frontend: "sends what surrounds the selection, shows it and can ask again without it".
 - **W2.** Con la casilla quitada o en una ventana excluida, el texto de la ventana no sale del equipo, también si el ajuste cambia antes de enviar. Test de frontend: "keeps the window's text on this computer in excluded windows or with the setting off", "applies the settings when a selection waiting for setup is finally sent", "applies a setting changed while the local model is being checked".
-- **W3.** El texto de la ventana solo va en la primera pregunta: ni en las repreguntas ni en el fichero del historial. Test de frontend: "sends the window's text only once: not in follow-ups nor in the history file".
+- **W3.** La app, el título, la URL y el texto de alrededor solo viajan en la primera pregunta si se permite el contexto. El historial conserva el título como metadato local de las entradas permitidas. Las repreguntas omiten el título también al reabrir entradas antiguas. Test de frontend: "sends the window's text only once: not in follow-ups nor in the history file".
 - **W4.** El texto de otra app no puede cerrar el bloque `<contexto>`. Test de frontend: "does not let the window's text close the context block".
 - **W5.** De la URL solo quedan el esquema, el host y los tramos de ruta que son palabras; nunca credenciales, `?query`, `#fragment`, ids ni tokens. Test: "page_address_keeps_only_scheme_host_and_path_of_web_pages".
 - **W6.** El texto de alrededor no lleva iconos ni huecos y mantiene la selección en el centro; los nombres no se repiten y se cortan a 1.500 caracteres. Test: "clean_around_drops_icons_and_keeps_the_selection_in_the_middle", "clean_names_skips_empty_and_repeated_neighbours".
@@ -104,7 +107,8 @@ Los datos de `src-tauri/tests/fixtures` son salidas reales de `claude -p`, `code
 - **D2.** Una sola instancia: abrirla otra vez no crea otra copia y muestra el recuadro. Prueba de humo.
 - **D3.** "Iniciar con Windows" viene desactivado. Prueba de humo.
 - **D4.** Esc oculta el recuadro. Test de frontend: "opens empty with a message when a snip has no text, and hides on Esc".
-- **D5.** Alt+X copia la selección de otra app y deja el portapapeles como estaba; el menú de la app de origen no se abre. A mano (teclas físicas).
+- **D5.** En Windows, copia una imagen, selecciona texto en otra app y pulsa Alt+X. Comprueba la explicación y pega la imagen original. Repite en una terminal con una orden en marcha y sin selección: el recuadro debe permitir escribir y la orden debe seguir en ejecución. Comprueba también el atajo físico con el contexto desactivado.
+- La prueba nativa `reads_a_windows_edit_selection_and_ignores_a_caret` lee un control de edición de Windows con texto seleccionado y con el cursor solo.
 - **D6.** Icono de la X en la bandeja y menú (Iniciar con Windows, Salir). A mano.
 
 ### 12 · Linux

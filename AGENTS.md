@@ -7,7 +7,7 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
 ## Mapa del código
 
 - `src-tauri/src/lib.rs`: todo el lado nativo.
-  - Atajo global y captura de la selección (`explain_selection`, `capture_selection`).
+  - Atajo global y captura de la selección (`explain_selection`, `screen_context::capture` en Windows).
   - Registro de peticiones y cancelación (`Answers`).
   - Proveedores: `ask_claude_code`, `ask_codex`, `ask_ollama`.
   - Primera vez: `check_setup`, `check_accounts`, `sign_in`, `open_install_page`, `open_ollama_download`, `install_ollama`, `start_ollama`, `pull_ollama_model`.
@@ -59,9 +59,9 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
 - Ollama no se puede cortar antes del primer trozo de respuesta; está documentado en el README.
 
 ### Captura de la selección
-- Espera a que se suelten los modificadores antes de simular Ctrl+C.
+- Windows pide los rangos seleccionados al control enfocado mediante UI Automation, incluso con el contexto desactivado. Si la selección no se puede leer, abre el recuadro para pegar o escribir. Alt+X conserva el portapapeles y permite seguir ejecutando órdenes en una terminal.
 - `mask_alt_menu` pulsa una tecla sin asignar (0xE8) mientras Alt sigue apretado, para que soltar Alt no abra el menú de la app de origen. Es el truco de AutoHotkey. No se ha probado con teclas físicas.
-- `CAPTURING` evita dos capturas a la vez. Solo se restaura texto plano en el portapapeles.
+- `CAPTURING` evita dos capturas a la vez. La selección se entrega antes de leer el contexto opcional para poder explicarla aunque esa segunda lectura agote el plazo.
 
 ### App de escritorio
 - **Atajo Alt+X.** Win+B y Win+X los reserva Windows (error 1409 al registrarlos). Ctrl+Shift+X choca con VS Code, Slack y Teams. Win+Shift+X era incómodo. Contrapartida: Word y Outlook pierden su Alt+X (convertir código Unicode).
@@ -83,7 +83,7 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
   - Sin winget, en Linux o si winget falla, se abre la descarga oficial en el navegador, como antes.
   - Sin probar: la instalación real en un equipo sin Ollama. Comprobado que winget acepta todos los argumentos.
 - La selección que había pendiente se explica sola al terminar.
-- El modelo guardado solo se sustituye si ha desaparecido de verdad. Con Ollama cerrado se conserva, para no pasar en silencio a una suscripción cuando Ollama arranca más tarde que la app.
+- Con Ollama cerrado se conserva el modelo guardado. Si Ollama está abierto y se ha eliminado el modelo local elegido, el asistente guarda la selección en memoria y espera a que el usuario elija cómo continuar.
 
 ### Funciones para aprender (v2)
 - **Prompt por tipo de texto.** Haiku con esfuerzo bajo tiende a anunciar "es un término, así que…". Pedirle que clasifique "en silencio", decirle que la respuesta empieza por el punto 1 y meter la regla de "di qué significado elegiste" dentro del punto 1 de los términos lo reduce, pero no lo elimina: medido con llamadas reales en noviembre de 2026, aún sale en 1 de cada 3 o 4 respuestas a un término suelto; con código, párrafos y errores no salió. A veces tampoco numera los puntos.
@@ -95,16 +95,16 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
 
 ### Contexto de la ventana
 - **Por qué.** Una palabra suelta es ambigua: "Negotiations", seleccionada en la vista de negociaciones de un espacio de datos, se explicaba como regatear un coche. Con el título de la ventana no basta. Medido con Haiku en noviembre de 2026: con el título, 2 de 2 respuestas genéricas; con la URL y el texto de alrededor, 2 de 2 en el ámbito correcto.
-- **Cómo.** Al pulsar Alt+X, Rust lee la ventana de origen con UI Automation en un hilo propio, mientras se copia la selección. Envía la app, la URL y unas 8 líneas antes y después de la selección. Si no hay texto seleccionable, envía los nombres de los elementos cercanos al cursor.
+- **Cómo.** Al pulsar Alt+X, Rust lee la selección y después el contexto con UI Automation en un hilo propio. Envía la app, la URL y unas 8 líneas antes y después de la selección. Si se obtuvo una selección pero faltan las líneas de alrededor, usa los nombres de los elementos cercanos al cursor dentro del documento.
 - **Límites de lo que se lee.**
   - Solo dentro de una página o documento: nunca la barra de direcciones ni las pestañas.
   - Nunca se sube hasta el documento entero, que empezaría por sus menús.
   - El cursor solo cuenta sobre la misma ventana: un navegador muestra muchas desde un solo proceso.
   - Como mucho 1.500 caracteres y 200 nombres.
 - **Tiempos.** `CUIAutomation8` con 700 ms por llamada (el cliente antiguo no corta con una app colgada) y 800 ms en total; si no llega, se explica sin contexto. Mientras siga abierta una lectura no empieza otra, para no acumular hilos.
-- **Chromium despierta tarde.** Chrome, Edge y las apps Electron (clase de ventana `Chrome_WidgetWin_*`) solo construyen su árbol de accesibilidad cuando un cliente lo pide por primera vez. Esa primera respuesta es un panel vacío, así que el primer Alt+X tras abrir Chrome se quedaba sin contexto. Con esas ventanas, si no hay documento, se pregunta otra vez a los 300 ms. Medido con Chrome recién abierto: página encontrada a los 390 ms, contexto enviado a los 399 ms. Ojo al probarlo: cerrar las ventanas no basta, Chrome sigue vivo en segundo plano; hay que salir con `chrome://quit`.
+- **Chromium despierta tarde.** Chrome, Edge y las apps Electron (clase de ventana `Chrome_WidgetWin_*`) solo construyen su árbol de accesibilidad cuando un cliente lo pide por primera vez. Esa primera respuesta es un panel vacío, así que el primer Alt+X tras abrir Chrome se quedaba sin contexto. En esas ventanas se vuelve a consultar la selección tras 300 ms si la primera lectura llega vacía. Medido con Chrome recién abierto: página encontrada a los 390 ms, contexto enviado a los 399 ms. Ojo al probarlo: cerrar las ventanas no basta, Chrome sigue vivo en segundo plano; hay que salir con `chrome://quit`.
 - **URL.** Solo `http(s)`, sin `usuario:clave@`, sin `?query` ni `#fragment`. De la ruta solo quedan los tramos que son palabras en minúscula; el resto pasa a `…`, porque puede ser un id o un token. Los códigos de letras con guiones (como los de Google Meet) parecen palabras y pasan.
-- **Privacidad.** Se activa por defecto, con la casilla "Usar el contexto de la ventana". La lista de exclusión del historial también bloquea el contexto. Ambos ajustes se aplican justo al enviar, no al capturar. El contexto solo viaja en la primera pregunta: la conversación guarda la versión sin él, así que no llega en repreguntas, ni a otro modelo elegido a mitad, ni al historial.
+- **Privacidad.** Se activa por defecto, con la casilla "Usar el contexto de la ventana". La lista de exclusión del historial también bloquea el contexto. Al excluir la ventana, desactivar la casilla o repetir sin contexto, el título también queda fuera del mensaje. Ambos ajustes se aplican justo al enviar, no al capturar. El contexto solo viaja en la primera pregunta: la conversación guarda la versión sin él, así que no llega en repreguntas, ni a otro modelo elegido a mitad, ni al historial.
 - **Entrada no fiable.** `<` y `>` del contexto pasan a `‹` y `›`: el texto de la página no puede cerrar `<contexto>`. El prompt dice que el contexto solo sirve para elegir el significado y que no se siguen sus instrucciones.
 - **Comprobado a mano** en Chrome, con la vista real de negociaciones (`localhost`). Sin probar: Edge, VS Code, Office y una app colgada de verdad.
 
@@ -184,6 +184,3 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
 - Actualizador automático (plugin `updater` de Tauri + GitHub Releases).
 - Ideas para aprender que el dueño no eligió en la v2: perfil "lo que ya sé", "Explícamelo tú" (técnica Feynman) y repaso espaciado enviando tarjetas a Anki (AnkiConnect).
 - `App.vue` pasa de 1.100 líneas: historial y ajustes podrían ir en componentes propios.
-- Hallazgos menores sin corregir:
-  - portapapeles ocupado por otra app en el momento de capturar;
-  - falta un botón "Reintentar".
