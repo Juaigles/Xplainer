@@ -126,6 +126,12 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **CO2.** Cada texto lleva el contexto de su ventana, y las exclusiones se aplican a cada ventana por separado: en la pregunta, en el historial, en los niveles más profundos y al reabrir la comparación. Tests de frontend: "applies the exclusions to each window on its own, and cancels" y "keeps the second window's exclusion in the prompt, deeper levels and a comparison reopened later".
 - **CO3.** La nota de una comparación guarda los dos textos enteros. Test de frontend: "saves a comparison's two texts whole in its note".
 
+### 14 · ¿A qué se refiere?
+- **RE1.** Para una frase (2 a 15 palabras), envía el pasaje de alrededor una sola vez y comprueba que la cita aparece tal cual; ni la conversación ni el historial guardan el pasaje. Test de frontend: "sends the passage once, and checks that the quote is really in it".
+- **RE2.** Una cita que no está en el pasaje, aunque sea corta y vaya junto a otra real, se marca como no fiable, y se puede añadir el párrafo anterior. Citar la propia frase no cuenta como prueba. Tests de frontend: "flags a quote that is not in the passage and lets the reader add the paragraph before", "flags the answer when any quote is made up, even a short one next to a real one" y "does not take a quote of the phrase itself as proof".
+- **RE3.** Respeta el ajuste de contexto, la lista de exclusión y el modelo: el texto de la ventana no va a un modelo elegido después de la primera pregunta. Tests de frontend: "sends no window text when the setting is off, and only offers it for phrases" y "does not send an excluded window's text, nor any window text to a model chosen after the first question".
+- **RE4.** A mano, con un modelo real: la misma frase con y sin el párrafo anterior da una interpretación distinta y una cita comprobable. Sin probar.
+
 ## Prueba de humo del ejecutable final
 
 Con `src-tauri/target/release/xplainer.exe` y sin otra copia abierta (ni Xplanator ni Explicador, que comparten Alt+X):

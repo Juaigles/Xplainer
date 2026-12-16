@@ -882,6 +882,119 @@ describe("notes", () => {
   });
 });
 
+describe("what a phrase refers to", () => {
+  const PASSAGE = "Suponemos que los datos siguen una distribución normal.\nEsta suposición falla con muestras pequeñas.";
+  const PHRASE = "Esta suposición falla con muestras pequeñas";
+
+  it("sends the passage once, and checks that the quote is really in it", async () => {
+    backend.answer = async (prompt) =>
+      prompt.includes("<pasaje>")
+        ? "Interpretación: a que los datos siguen una normal.\nCita: «los datos siguen una distribución normal»\n>> ¿Uno?"
+        : answerTo(prompt);
+    const app = await open();
+    await explain(PHRASE, "Paper.pdf", { app: "evince", url: "", around: PASSAGE });
+    await settle();
+    await buttonNamed(app, "¿A qué se refiere?").trigger("click");
+    await settle();
+    expect(lastPrompt()).toContain(`<pasaje>\n${PASSAGE}\n</pasaje>`);
+    expect(lastPrompt()).toContain("Cita:");
+    expect(app.find(".verified").text()).toContain("aparece tal cual");
+    expect(buttonNamed(app, "Añadir el párrafo anterior")).toBeUndefined();
+    // Neither the conversation nor the history keeps the passage (only the answer's own quote).
+    expect(backend.history as string).not.toContain("<pasaje>");
+    expect(backend.history as string).not.toContain("Suponemos");
+  });
+
+  it("flags a quote that is not in the passage and lets the reader add the paragraph before", async () => {
+    let made = true;
+    backend.answer = async (prompt) => {
+      if (!prompt.includes("¿A qué se refiere")) return answerTo(prompt);
+      if (made) return "Interpretación: a la normalidad.\nCita: «los datos son normales»";
+      return "Interpretación: a la normalidad.\nCita: «los datos siguen una distribución normal»";
+    };
+    const app = await open();
+    await explain(PHRASE, "Paper.pdf", { app: "evince", url: "", around: PHRASE });
+    await settle();
+    await buttonNamed(app, "¿A qué se refiere?").trigger("click");
+    await settle();
+    expect(app.find(".error").text()).toContain("no aparece en el texto que se envió");
+
+    made = false;
+    await buttonNamed(app, "Añadir el párrafo anterior").trigger("click");
+    await app.find(".paragraph textarea").setValue("Suponemos que los datos siguen una distribución normal.");
+    await app.find(".paragraph").trigger("submit");
+    await settle();
+    expect(lastPrompt()).toContain("<pasaje>\nSuponemos que los datos siguen una distribución normal.\n" + PHRASE);
+    expect(app.findAll(".verified")).toHaveLength(1);
+  });
+
+  it("does not take a quote of the phrase itself as proof", async () => {
+    backend.answer = async (prompt) =>
+      prompt.includes("¿A qué se refiere")
+        ? `Interpretación: a una suposición.\nCita: «Sin embargo, ${PHRASE.toLowerCase()}.»`
+        : answerTo(prompt);
+    const app = await open();
+    await explain(PHRASE, "Paper.pdf", { app: "evince", url: "", around: `Sin embargo, ${PHRASE.toLowerCase()}.` });
+    await settle();
+    await buttonNamed(app, "¿A qué se refiere?").trigger("click");
+    await settle();
+    expect(app.find(".verified").exists()).toBe(false);
+    expect(buttonNamed(app, "Añadir el párrafo anterior")).toBeDefined();
+  });
+
+  it("sends no window text when the setting is off, and only offers it for phrases", async () => {
+    localStorage.setItem("xplainer.screenContext", "false");
+    backend.answer = async (prompt) =>
+      prompt.includes("¿A qué se refiere") ? "Interpretación: no se sabe.\nCita: ninguna\nFalta: el párrafo anterior." : answerTo(prompt);
+    const app = await open();
+    await explain(PHRASE, "Paper.pdf", { app: "evince", url: "", around: PASSAGE });
+    await settle();
+    await buttonNamed(app, "¿A qué se refiere?").trigger("click");
+    await settle();
+    expect(lastPrompt()).not.toContain("distribución normal");
+    expect(lastPrompt()).toContain("No tengo el pasaje");
+    expect(buttonNamed(app, "Añadir el párrafo anterior")).toBeDefined();
+
+    await explain("TCP");
+    await settle();
+    expect(buttonNamed(app, "¿A qué se refiere?")).toBeUndefined();
+  });
+
+  it("does not send an excluded window's text, nor any window text to a model chosen after the first question", async () => {
+    const refer = async (windowTitle: string, model?: string) => {
+      backend.calls = [];
+      const app = await open();
+      await explain(PHRASE, windowTitle, { app: "firefox", url: "", around: PASSAGE });
+      await settle();
+      if (model) await app.find("select.model").setValue(model);
+      await buttonNamed(app, "¿A qué se refiere?").trigger("click");
+      await settle();
+      wrapper!.unmount();
+      return lastPrompt();
+    };
+    expect(await refer("Paper — Firefox")).toContain("distribución normal");
+    expect(await refer("Mi banco — Firefox")).not.toContain("distribución normal");
+    const switched = await refer("Paper — Firefox", "claude");
+    expect(calls("ask_claude_code")).toHaveLength(1);
+    expect(switched).not.toContain("distribución normal");
+    expect(switched).toContain("No tengo el pasaje");
+  });
+
+  it("flags the answer when any quote is made up, even a short one next to a real one", async () => {
+    backend.answer = async (prompt) =>
+      prompt.includes("¿A qué se refiere")
+        ? "Interpretación: a la normalidad.\nCita: «los datos siguen una distribución normal» … «son raros»"
+        : answerTo(prompt);
+    const app = await open();
+    await explain(PHRASE, "Paper.pdf", { app: "evince", url: "", around: PASSAGE });
+    await settle();
+    await buttonNamed(app, "¿A qué se refiere?").trigger("click");
+    await settle();
+    expect(app.find(".verified").exists()).toBe(false);
+    expect(app.find(".error").text()).toContain("no aparece en el texto que se envió");
+  });
+});
+
 describe("comparing two selections", () => {
   it("keeps the first text, shows both before sending and compares them with each window's context", async () => {
     const app = await open();

@@ -57,6 +57,8 @@ interface Selection {
 interface ChatEntry {
   role: "user" | "assistant";
   text: string;
+  /** For a «¿A qué se refiere?» answer: the passage it was asked about, which its quote must come from. */
+  passage?: string;
 }
 
 /** The conversation as every model receives it: plain text, so you can switch models midway. */
@@ -130,6 +132,12 @@ const DEFAULT_EXCLUDED = [
 
 const SUGGESTION_LINE = /^\s*>>?\s*/;
 
+const REFER_LABEL = "¿A qué se refiere?";
+/** The line with the quotes of a «¿A qué se refiere?» answer, and each quote in it. */
+const QUOTE_LINE = /^\s*Cita:(.*)$/m;
+const QUOTED = /[«"“]([^»"”]+)[»"”]/g;
+const MISSING_LINE = /^\s*Falta:/m;
+
 /** Follow-ups under the last answer that change its level without typing. */
 const REPHRASINGS = [
   { label: "Más simple", prompt: "Explícamelo de forma más simple, como si no supiera nada del tema." },
@@ -168,6 +176,9 @@ const contextLabel = ref("");
 const comparing = ref<{ first: Excerpt; second: Excerpt | null } | null>(null);
 /** The other windows a comparison on screen came from: their exclusions apply too. */
 const comparedSources = ref<string[]>([]);
+/** The paragraph the reader added for «¿A qué se refiere?», when the passage fell short. */
+const addedParagraph = ref("");
+const paragraphDraft = ref<string | null>(null);
 
 /** The shortcuts this computer has: on Wayland none for explaining (the user binds one in the
  * desktop), and the snip only on Windows. Windows' until Rust says otherwise. */
@@ -232,6 +243,8 @@ let source = "";
 let sourceScreen: ScreenContext | null = null;
 // The windows of the levels above a conversation reopened from the history.
 let inheritedSources: string[] = [];
+// The model the window's text went to with the first question: no other model gets it later.
+let contextModel = "";
 // Identifies the conversation on screen in the history.
 let conversationId = Date.now();
 // Until the history file is read, writing it could wipe what it holds.
@@ -571,8 +584,9 @@ function contextLines(windowTitle: string, screen: ScreenContext | null): string
 }
 
 /** The first question as sent, with only the context the settings allow at that moment. */
-function sentFirstQuestion(): string {
+function sentFirstQuestion(option: ModelOption): string {
   const screen = allowedScreen(source, sourceScreen);
+  contextModel = screen ? option.id : "";
   const context = contextLines(source, screen);
   sentContext.value = screen ? context : [];
   contextLabel.value = screen ? [screen.app, hostOf(screen.url)].filter(Boolean).join(" · ") : "";
@@ -591,6 +605,78 @@ function askFirstQuestion() {
 /** The window's text stays on this computer when the setting is off or the window is excluded. */
 function allowedScreen(windowTitle: string, screen: ScreenContext | null): ScreenContext | null {
   return screenContextEnabled.value && !isExcluded(windowTitle) ? screen : null;
+}
+
+/** «¿A qué se refiere?» for a phrase (not a word, code or a whole text), at the first level of a selection. */
+const canRefer = computed(() => {
+  const words = term.value.trim().split(/\s+/).length;
+  const phrase = !term.value.includes("\n") && words >= 2 && words <= 15;
+  return phrase && rephrasings.value.length > 0 && !trail.value.length && !comparedSources.value.length;
+});
+
+/**
+ * The passage a «¿A qué se refiere?» answer may quote: what the reader added, then the window's
+ * text, which only the model that already got it with the first question gets again.
+ */
+function referPassage(option: ModelOption): string {
+  const around = option.id === contextModel ? (allowedScreen(source, sourceScreen)?.around ?? "") : "";
+  return [addedParagraph.value.trim(), around].filter(Boolean).join("\n");
+}
+
+function referPrompt(phrase: string, passage: string): string {
+  const block = passage
+    ? `<pasaje>\n${inert(passage)}\n</pasaje>`
+    : "No tengo el pasaje donde aparece: solo la expresión.";
+  return `¿A qué se refiere «${phrase}» dentro de su pasaje? Esta vez no sigas la estructura de la primera explicación. Responde solo con estas líneas:
+Interpretación: a qué se refiere, en una o dos frases.
+Cita: «las palabras del pasaje donde se dice aquello a lo que se refiere, copiadas exactamente igual». No cites la propia expresión.
+Si el pasaje no dice a qué se refiere, no lo adivines: escribe «Cita: ninguna» y añade la línea «Falta: qué texto haría falta ver». Si el pasaje sí lo dice, no escribas la línea «Falta».
+${block}`;
+}
+
+/**
+ * Asks what the phrase refers to with the passage around it. The passage, like the first
+ * question's context, is sent only this once and never kept in the conversation or the history.
+ */
+function askRefer() {
+  paragraphDraft.value = null;
+  const phrase = term.value;
+  void ask(`¿A qué se refiere «${phrase}» en su pasaje?`, REFER_LABEL, (option) => {
+    const passage = referPassage(option);
+    // The answer being written is the last entry: its quote is checked against this passage.
+    chat.value[chat.value.length - 1].passage = passage;
+    return referPrompt(phrase, passage);
+  });
+}
+
+/** Spaces and the guards against closing tags (‹ ›) must not make a real quote look made up. */
+function comparable(text: string): string {
+  return text.replace(/‹/g, "<").replace(/›/g, ">").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Whether a «¿A qué se refiere?» answer quotes the passage word for word, and whether the passage
+ * fell short. A quote of the phrase itself proves nothing, so it does not count.
+ */
+function quoteCheck(entry: ChatEntry): { quote: string; found: boolean; missing: boolean } | null {
+  if (entry.passage === undefined || !answerText(entry.text)) return null;
+  const line = QUOTE_LINE.exec(entry.text)?.[1] ?? "";
+  const phrase = comparable(term.value).toLocaleLowerCase();
+  // Without the phrase, a quote must still say something: "Sin embargo, <the phrase>" does not.
+  const says = (quote: string) => quote.toLocaleLowerCase().replace(phrase, " ").split(/\s+/).filter((word) => /\p{L}/u.test(word)).length >= 3;
+  const all = [...line.matchAll(QUOTED)].map((match) => comparable(match[1]).replace(/[.,;:]$/, ""));
+  const quotes = all.filter(says);
+  const passage = comparable(entry.passage);
+  // Every quote must be real, even one too short to count as the answer.
+  const found = quotes.length > 0 && all.every((quote) => passage.includes(quote));
+  return { quote: quotes.join(" … "), found, missing: !found || MISSING_LINE.test(entry.text) };
+}
+
+function addParagraph() {
+  const text = paragraphDraft.value?.trim();
+  if (!text) return;
+  addedParagraph.value = [text, addedParagraph.value].filter(Boolean).join("\n");
+  askRefer();
 }
 
 /** Keeps this text to compare it with the next one the reader selects. */
@@ -727,7 +813,7 @@ async function chosenModel(): Promise<ModelOption | undefined> {
  * `sentOnce`: what the model gets this time instead of `content`, which the conversation keeps.
  * Built at the last moment, so a setting changed while the model was being checked counts.
  */
-async function ask(content: string, shown?: string, sentOnce?: () => string) {
+async function ask(content: string, shown?: string, sentOnce?: (option: ModelOption) => string) {
   if (streaming.value) return;
   const started = generation;
   const option = await chosenModel();
@@ -755,7 +841,7 @@ async function ask(content: string, shown?: string, sentOnce?: () => string) {
 
   try {
     const messages = [...conversation];
-    if (sentOnce) messages[messages.length - 1] = { role: "user", content: sentOnce() };
+    if (sentOnce) messages[messages.length - 1] = { role: "user", content: sentOnce(option) };
     const reply = await answerWith(option, messages, onText, request);
     if (request.aborted) return;
     // A CLI may retry a failed stream and repeat or drop chunks; the final text is the clean one.
@@ -785,6 +871,7 @@ function interrupt() {
   input.value = "";
   picked.value = null;
   view.value = "chat";
+  paragraphDraft.value = null;
 }
 
 function start(selection: Selection) {
@@ -799,6 +886,8 @@ function start(selection: Selection) {
   comparing.value = null;
   comparedSources.value = [];
   inheritedSources = [];
+  contextModel = "";
+  addedParagraph.value = "";
   sentContext.value = [];
   term.value = selection.text.trim();
   if (!ready.value) {
@@ -911,9 +1000,11 @@ function openEntry(entry: HistoryEntry) {
   source = entry.source;
   // The window's text belongs to the conversation it was read for, not to this one.
   sourceScreen = null;
+  contextModel = "";
   comparing.value = null;
   comparedSources.value = entry.compared ?? [];
   inheritedSources = entry.inherited ?? [];
+  addedParagraph.value = "";
   term.value = entry.term;
   history = [...entry.messages];
   // The first message is the hidden prompt with the selection; quick follow-ups show their label.
@@ -1273,6 +1364,21 @@ onUnmounted(() => {
         <p v-else-if="streaming && index === chat.length - 1" class="notice">
           {{ loadingModel ? "Cargando el modelo en memoria…" : "Pensando…" }}
         </p>
+        <template v-if="!(streaming && index === chat.length - 1) && quoteCheck(entry)">
+          <p v-if="quoteCheck(entry)?.found" class="verified">✓ La cita aparece tal cual en el texto que se envió.</p>
+          <p v-else-if="quoteCheck(entry)?.quote" class="error">
+            ⚠ Esta cita no aparece en el texto que se envió: no te fíes de ella.
+          </p>
+          <template v-if="quoteCheck(entry)?.missing && index === chat.length - 1">
+            <button v-if="paragraphDraft === null" class="outline" @click="paragraphDraft = ''">
+              Añadir el párrafo anterior
+            </button>
+            <form v-else class="paragraph" @submit.prevent="addParagraph">
+              <textarea v-model="paragraphDraft" rows="4" aria-label="Párrafo anterior" placeholder="Pega aquí el párrafo anterior…" />
+              <button :disabled="!paragraphDraft.trim() || streaming">Preguntar otra vez</button>
+            </form>
+          </template>
+        </template>
       </template>
 
       <p v-if="error" class="error">{{ error }}</p>
@@ -1281,6 +1387,7 @@ onUnmounted(() => {
         <button v-for="option in rephrasings" :key="option.label" @click="ask(option.prompt, option.label)">
           {{ option.label }}
         </button>
+        <button v-if="canRefer" @click="askRefer">{{ REFER_LABEL }}</button>
         <button v-if="!comparedSources.length && !trail.length && !comparing" @click="startComparison">
           Comparar con otra selección
         </button>
@@ -1642,6 +1749,12 @@ header {
   color: var(--accent);
 }
 
+.verified {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.paragraph,
 .compare {
   display: flex;
   flex-direction: column;
@@ -1652,12 +1765,27 @@ header {
   border-radius: 8px;
 }
 
+.paragraph {
+  padding: 0;
+  border: none;
+}
+
+.paragraph textarea {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
 .compare span {
   display: flex;
   gap: 6px;
 }
 
-.compare button {
+.compare button,
+.paragraph button {
   align-self: flex-start;
   padding: 4px 12px;
   border: none;
