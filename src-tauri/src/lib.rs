@@ -84,6 +84,9 @@ struct Selection {
     text: String,
     window_title: String,
     context: Option<ScreenContext>,
+    /// A screen snip, as base64 PNG: the popup offers to explain it as an image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
 }
 
 /// Hides the console window that Windows would open for a child process.
@@ -314,11 +317,12 @@ async fn ask_claude_code(
     effort: String,
     system: String,
     prompt: String,
+    image: Option<String>,
     on_text: Channel<String>,
 ) -> Result<String, String> {
     blocking(app, move |answers| {
-        let command = claude_command(&model, &effort, &system);
-        run_cli(answers, request_id, command, &prompt, "Claude Code", |event, outcome| {
+        let (command, input) = claude_request(&model, &effort, &system, &prompt, image.as_deref());
+        run_cli(answers, request_id, command, &input, "Claude Code", |event, outcome| {
             on_claude_event(event, outcome, &mut |text| {
                 let _ = on_text.send(text.to_string());
             })
@@ -341,6 +345,28 @@ fn claude_command(model: &str, effort: &str, system: &str) -> Command {
     // Use the subscription login: with these set, `claude -p` would bill the API instead.
     command.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
     command
+}
+
+/// The `claude -p` command and what goes to its stdin. With an image, the question goes as a
+/// stream-json user message with both parts.
+fn claude_request(model: &str, effort: &str, system: &str, prompt: &str, image: Option<&str>) -> (Command, String) {
+    let mut command = claude_command(model, effort, system);
+    match image {
+        Some(image) => {
+            command.args(["--input-format", "stream-json"]);
+            (command, claude_image_input(prompt, image))
+        }
+        None => (command, prompt.to_string()),
+    }
+}
+
+/// The `--input-format stream-json` line for a question about an image (base64 PNG).
+fn claude_image_input(prompt: &str, image: &str) -> String {
+    let content = json!([
+        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": image } },
+        { "type": "text", "text": prompt },
+    ]);
+    format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }))
 }
 
 /// One line of `claude -p --output-format stream-json`: partial text, or the final result.
@@ -379,17 +405,42 @@ async fn ask_codex(
     model: String,
     effort: String,
     prompt: String,
+    image: Option<String>,
     on_text: Channel<String>,
 ) -> Result<String, String> {
     blocking(app, move |answers| {
-        let command = codex_command(&model, &effort)?;
-        run_cli(answers, request_id, command, &prompt, "Codex", |event, outcome| {
-            on_codex_event(event, outcome, &mut |text| {
-                let _ = on_text.send(text.to_string());
+        // Codex takes images only as files: one for this request, removed when it ends.
+        let file = image.as_deref().map(|image| image_file(request_id, image)).transpose()?;
+        let answer = codex_command(&model, &effort, file.as_deref()).and_then(|command| {
+            run_cli(answers, request_id, command, &prompt, "Codex", |event, outcome| {
+                on_codex_event(event, outcome, &mut |text| {
+                    let _ = on_text.send(text.to_string());
+                })
             })
-        })
+        });
+        if let Some(file) = file {
+            let _ = std::fs::remove_file(file);
+        }
+        answer
     })
     .await
+}
+
+/// Writes a base64 PNG to a file of its own in the temporary folder.
+fn image_file(request_id: u64, image: &str) -> Result<PathBuf, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(image)
+        .map_err(|error| format!("La imagen no es válida: {error}"))?;
+    let path = std::env::temp_dir().join(format!("xplainer-{request_id}.png"));
+    // A new file only: in a shared temporary folder, an existing name could be a planted link.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("No se pudo preparar la imagen: {error}"))?;
+    file.write_all(&bytes).map_err(|error| format!("No se pudo preparar la imagen: {error}"))?;
+    Ok(path)
 }
 
 /// On Windows through `cmd`, so it also finds a `codex.cmd` launcher (npm, Volta); every argument
@@ -404,7 +455,7 @@ fn codex() -> Command {
     }
 }
 
-fn codex_command(model: &str, effort: &str) -> Result<Command, String> {
+fn codex_command(model: &str, effort: &str, image: Option<&Path>) -> Result<Command, String> {
     let effort_setting = format!("model_reasoning_effort={}", plain_word(effort)?);
     let mut command = codex();
     command.args([
@@ -413,8 +464,16 @@ fn codex_command(model: &str, effort: &str) -> Result<Command, String> {
         // shell, app connectors, writes or web. The selected text is untrusted input.
         "--ignore-user-config", "--ignore-rules", "-s", "read-only",
         "--disable", "shell_tool", "--disable", "apps", "-c", "project_doc_max_bytes=0",
-        "-c", "web_search=disabled", "-c", &effort_setting, "-m", plain_word(model)?, "-",
+        "-c", "web_search=disabled", "-c", &effort_setting, "-m", plain_word(model)?,
     ]);
+    if let Some(image) = image {
+        // An option of `exec`, so after it, and joined with `=`: `-i <FILE>...` would also take
+        // the `-` that follows as an image. On Windows the path also goes through `cmd`: no
+        // characters it would interpret.
+        let path = image.to_str().filter(|path| !path.contains(['&', '|', '<', '>', '^', '%', '!', '"']));
+        command.arg(format!("--image={}", path.ok_or("La carpeta temporal tiene caracteres que no se pueden usar.")?));
+    }
+    command.arg("-"); // The prompt, from stdin.
     // Use the ChatGPT login: with this set, Codex would bill the API instead.
     command.env_remove("CODEX_API_KEY");
     Ok(command)
@@ -439,6 +498,9 @@ fn on_codex_event(event: &Value, outcome: &mut Outcome, on_text: &mut impl FnMut
 struct ChatMessage {
     role: String,
     content: String,
+    /// Base64 images, for models that can see them.
+    #[serde(default)]
+    images: Option<Vec<String>>,
 }
 
 /// Free models served by Ollama (local ones and Ollama's cloud ones), streaming the text.
@@ -470,7 +532,7 @@ fn run_ollama(
     on_text: impl FnMut(&str),
 ) -> Result<String, String> {
     let mut chat = vec![json!({ "role": "system", "content": system })];
-    chat.extend(messages.iter().map(|message| json!({ "role": message.role, "content": message.content })));
+    chat.extend(messages.iter().map(ollama_message));
     let mut body = json!({
         "model": model, "messages": chat, "stream": true, "think": false, "keep_alive": OLLAMA_KEEP_ALIVE,
     });
@@ -500,6 +562,15 @@ fn run_ollama(
         || answers.is_live(request_id),
         on_text,
     )
+}
+
+/// A message as `/api/chat` takes it, with its images when it has any.
+fn ollama_message(message: &ChatMessage) -> Value {
+    let mut value = json!({ "role": message.role, "content": message.content });
+    if let Some(images) = &message.images {
+        value["images"] = json!(images);
+    }
+    value
 }
 
 /// Reads Ollama's streamed chat (one JSON object per line) while `keep_going` holds.
@@ -601,16 +672,22 @@ fn listed_as_loaded(running: &Value, model: &str) -> bool {
     })
 }
 
-/// Models in Ollama that can chat; `None` if Ollama is not running.
-fn fetch_ollama_models() -> Option<Vec<String>> {
-    let tags: Value = ollama(Some(Duration::from_secs(3)))
+/// Ollama's `/api/tags`: its models and what each can do; `None` if Ollama is not running.
+fn fetch_ollama_tags() -> Option<Value> {
+    ollama(Some(Duration::from_secs(3)))
         .get(format!("{OLLAMA_URL}/api/tags"))
         .call()
         .ok()?
         .body_mut()
         .read_json()
-        .ok()?;
-    chat_models(&tags)
+        .ok()
+}
+
+/// The models in an `/api/tags` answer that can see images.
+fn vision_models(tags: &Value) -> Vec<String> {
+    let models = tags["models"].as_array().into_iter().flatten();
+    let sees = |model: &&Value| model["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "vision"));
+    models.filter(sees).filter_map(|model| model["name"].as_str().map(String::from)).collect()
 }
 
 /// The models in an `/api/tags` answer that can chat.
@@ -636,6 +713,8 @@ struct Setup {
     ollama_installed: bool,
     ollama_running: bool,
     ollama_models: Vec<String>,
+    /// The Ollama models that can see images.
+    ollama_vision_models: Vec<String>,
     /// Subscription CLIs found on the PATH: "claude", "codex".
     clis: Vec<String>,
     /// Ollama can be installed from here, with Windows' package manager.
@@ -714,13 +793,15 @@ fn recommended_for(memory_gb: u64) -> (&'static str, &'static str) {
 #[tauri::command]
 async fn check_setup() -> Result<Setup, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let models = fetch_ollama_models();
+        let tags = fetch_ollama_tags();
+        let models = tags.as_ref().and_then(chat_models);
         let (model, size) = recommended_model();
         Setup {
             // Installed means something `start_ollama` can open.
             ollama_installed: models.is_some() || ollama_app_path().is_some(),
             ollama_running: models.is_some(),
             ollama_models: models.unwrap_or_default(),
+            ollama_vision_models: tags.as_ref().map(vision_models).unwrap_or_default(),
             // Exactly what `ask_*` can launch. On Windows `claude` must be the native
             // `claude.exe` (an npm `claude.cmd` would be found by `where claude` but cannot be
             // started directly); `codex` goes through `cmd`, which also finds a `codex.cmd`.
@@ -1151,11 +1232,11 @@ fn explain_selection(app: &AppHandle) {
     };
     if in_popup {
         // A word selected in an answer: explain it one level deeper, without moving the popup.
-        let _ = app.emit("explain-deeper", Selection { text, window_title, context: None });
+        let _ = app.emit("explain-deeper", Selection { text, window_title, context: None, image: None });
         return;
     }
     let context = pending.and_then(|pending| pending.finish());
-    let _ = app.emit("explain", Selection { text, window_title, context });
+    let _ = app.emit("explain", Selection { text, window_title, context, image: None });
     show_popup_near_cursor(app);
 }
 
@@ -1225,21 +1306,38 @@ fn rows(mut lines: Vec<(f32, f32, f32, String)>) -> String {
 #[cfg(windows)]
 fn explain_snip(app: &AppHandle, snip: u64) {
     let window_title = foreground_window_title();
-    let Some(image) = snip_screen(snip) else {
+    let Some(snipped) = snip_screen(snip) else {
         return;
     };
-    let failure = match recognize_text(&image) {
-        Ok(text) if !text.trim().is_empty() => {
-            let _ = app.emit("explain", Selection { text, window_title, context: None });
+    // The snip goes along, so a chart can be explained as an image; a chart may have no text.
+    let image = png_base64(&snipped);
+    let failure = match recognize_text(&snipped) {
+        Ok(text) if !text.trim().is_empty() || image.is_some() => {
+            let _ = app.emit("explain", Selection { text, window_title, context: None, image });
             None
         }
         Ok(_) => Some("No he encontrado texto en el recorte.".to_string()),
+        // The chart can still be explained: "snip-failed" would start over without the image.
+        Err(_) if image.is_some() => {
+            let _ = app.emit("explain", Selection { text: String::new(), window_title, context: None, image });
+            None
+        }
         Err(error) => Some(format!("No se pudo leer el texto del recorte: {}", error.message())),
     };
     if let Some(message) = failure {
         let _ = app.emit("snip-failed", message);
     }
     show_popup_near_cursor(app);
+}
+
+/// The snip as base64 PNG, to send to a model that can see images.
+#[cfg(windows)]
+fn png_base64(snip: &arboard::ImageData) -> Option<String> {
+    use base64::Engine;
+    let pixels = image::RgbaImage::from_raw(snip.width as u32, snip.height as u32, snip.bytes.to_vec())?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
 }
 
 /// "Usar el contexto de la ventana", from the settings.
@@ -1268,7 +1366,7 @@ fn popup_is_foreground(app: &AppHandle) -> bool {
 fn explain_selection(app: &AppHandle) {
     if popup_is_foreground(app) {
         // A word selected in an answer: the popup reads its own selection and goes one level deeper.
-        let _ = app.emit("explain-deeper", Selection { text: String::new(), window_title: String::new(), context: None });
+        let _ = app.emit("explain-deeper", Selection { text: String::new(), window_title: String::new(), context: None, image: None });
         return;
     }
     let window = screen_context::start().and_then(|pending| pending.finish());
@@ -1277,7 +1375,7 @@ fn explain_selection(app: &AppHandle) {
         None => (String::new(), linux::Selected::Unknown, None),
     };
     let text = linux::current_selection(seen, linux::primary_selection());
-    let _ = app.emit("explain", Selection { text, window_title, context });
+    let _ = app.emit("explain", Selection { text, window_title, context, image: None });
     show_popup_near_cursor(app);
 }
 
@@ -1378,7 +1476,7 @@ pub fn run() {
                     return;
                 }
             }
-            let empty = Selection { text: String::new(), window_title: String::new(), context: None };
+            let empty = Selection { text: String::new(), window_title: String::new(), context: None, image: None };
             let _ = app.emit("explain", empty);
             show_popup_near_cursor(app);
         }))

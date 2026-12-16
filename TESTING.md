@@ -86,7 +86,7 @@ Los datos de `src-tauri/tests/fixtures` son salidas reales de `claude -p`, `code
 
 ### 6 · OCR con recorte (Win+Shift+Z)
 - **R2.** El OCR de Windows lee texto y código de una imagen, con las líneas en orden. Test: "ocr_reads_text_and_code_from_an_image", "ocr_rows_join_pieces_of_the_same_line_in_order".
-- **R3.** Un recorte sin texto abre el recuadro con un aviso. Test de frontend: "opens empty with a message when a snip has no text…".
+- **R3.** Un recorte sin texto abre el recuadro con «Explicar este gráfico» (sección 16); solo si no hay imagen, con un aviso. Test de frontend: "opens empty with a message when a snip has no text…".
 - **R4.** Win+Shift+Z queda registrado. Prueba de humo.
 - **R5.** Recortar con la herramienta de Windows y cancelar con Esc. A mano.
 
@@ -137,6 +137,15 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **GL2.** Exporta solo los marcados a una nota; exportar otra vez actualiza esa misma nota, y un doble clic no crea dos. Tests de frontend: el anterior y "exports once when the button is clicked twice before the note exists".
 - **GL3.** La lista sobrevive a reinicios hasta «Empezar otra sesión», que pide confirmación. Test de frontend: "keeps the list across restarts until a new session starts".
 - **GL4.** Las filas caben en el ancho del recuadro (440 px) sin desbordarse. A mano, con el arnés del navegador.
+
+### 16 · Explicar un gráfico del recorte
+- **GR1.** Con un recorte, «Explicar este gráfico» enseña la imagen exacta y el modelo que la recibiría; no se envía nada hasta confirmar, con una pregunta opcional. El prompt pide ejes, unidades, lo que falta y no deducir causas de un cruce. Test de frontend: "previews the snip and the model, and sends the image only after confirming, only to that model".
+- **GR2.** La imagen va en cada pregunta de esa conversación, solo al modelo confirmado, y nunca al historial; no baja a un nivel más profundo, vuelve al regresar y desaparece con una selección nueva. En esa conversación no se ofrecen las acciones de un texto suelto. Tests de frontend: el anterior, "keeps the image to its own level: not deeper, back again on return, gone with a new selection" y "offers no single-text actions in a chart conversation, and no chart before the first-run choice".
+- **GR3.** Con un modelo que solo lee texto, el OCR sigue igual y se ofrecen los modelos que ven imágenes (Claude, Codex y los de Ollama con `vision`). Tests de frontend: "keeps the OCR with a text-only model and offers the models that can see" y "sends the image to an Ollama model that can see, inside the first message"; Rust: "only_models_that_can_see_are_offered_for_images".
+- **GR4.** No se ofrece ni se envía para una ventana de la lista de exclusión, aunque después se escriba una pregunta o la exclusión se añada con la vista previa abierta. Test de frontend: "does not offer a snip of an excluded window, even after a typed question or a late exclusion".
+- **GR5.** Cada modelo recibe la imagen como la acepta: Claude en un mensaje `stream-json`, Codex como fichero (`--image=`, opción de `exec`, sin tragarse el `-` del prompt, en un fichero nuevo) y Ollama en `images` del primer mensaje. Test: "an_image_goes_to_each_model_as_it_takes_it".
+- **GR6.** Con modelos reales, un gráfico de dos series que se cruzan: la respuesta dice qué es igual en el cruce, en sus unidades (50 %), y no deduce una causa. Tests ignorados: "real_claude_sees_a_chart" y "real_codex_sees_a_chart" (comprobados en diciembre de 2026). Sin probar con Ollama: no estaba instalado.
+- **GR7.** El recorte de Windows llega con su imagen. Sin probar en Windows; compilado con `cargo check --target x86_64-pc-windows-msvc`.
 
 ## Prueba de humo del ejecutable final
 

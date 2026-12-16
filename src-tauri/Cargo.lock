@@ -5255,6 +5255,7 @@ version = "0.3.0"
 dependencies = [
  "arboard",
  "atspi",
+ "base64 0.23.1",
  "gtk",
  "image",
  "libc",

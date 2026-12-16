@@ -17,6 +17,7 @@ interface Backend {
     ollama_installed: boolean;
     ollama_running: boolean;
     ollama_models: string[];
+    ollama_vision_models?: string[];
     clis: string[];
     winget: boolean;
     recommended_model: string;
@@ -62,6 +63,7 @@ function lastPrompt(): string {
 }
 
 const calls = (cmd: string) => backend.calls.filter((call) => call.cmd === cmd);
+const lastCall = (cmd: string) => calls(cmd)[calls(cmd).length - 1];
 
 beforeEach(() => {
   localStorage.clear();
@@ -147,6 +149,12 @@ async function open(): Promise<VueWrapper> {
   await vi.waitFor(() => expect(calls("read_history")).toHaveLength(1));
   await flushPromises();
   return wrapper;
+}
+
+/** What Rust emits after a screen snip: the text it read and the image. */
+async function snip(text: string, windowTitle = "Informe.pdf", image = "AAAA") {
+  await emit("explain", { text, window_title: windowTitle, context: null, image });
+  await flushPromises();
 }
 
 /** What Rust emits when the user selects text and presses Alt+X. */
@@ -1179,5 +1187,162 @@ describe("glossary", () => {
     await button.trigger("click");
     await flushPromises();
     expect(calls("save_note")).toHaveLength(1);
+  });
+});
+
+describe("explaining a chart", () => {
+  it("previews the snip and the model, and sends the image only after confirming, only to that model", async () => {
+    localStorage.setItem("xplainer.model", "claude");
+    const app = await open();
+    await snip("Cuota de mercado 2019 2025");
+    await settle();
+    const asked = backend.calls.filter((call) => call.cmd.startsWith("ask_")).length;
+    await buttonNamed(app, "Explicar este gráfico").trigger("click");
+    expect(app.find(".chart img").attributes("src")).toBe("data:image/png;base64,AAAA");
+    expect(app.find(".chart").text()).toContain("Se enviará esta imagen a Claude Haiku");
+    expect(backend.calls.filter((call) => call.cmd.startsWith("ask_"))).toHaveLength(asked); // Not before confirming.
+
+    await app.find('.chart input[aria-label="Pregunta sobre el gráfico"]').setValue("¿Qué significa el cruce?");
+    await app.find(".chart").trigger("submit");
+    await settle();
+    const sent = lastCall("ask_claude_code").args;
+    expect(sent.image).toBe("AAAA");
+    expect(sent.prompt).toContain("Pregunta: ¿Qué significa el cruce?");
+    expect(sent.prompt).toContain("no deduzcas una causa solo por el cruce");
+    expect(sent.prompt).toContain("Describe los ejes, sus unidades y las tendencias visibles");
+    expect(sent.prompt).toContain("Si una etiqueta no se lee o el recorte no incluye la leyenda, di qué falta");
+    expect(app.find("header .term").text()).toBe("Gráfico: ¿Qué significa el cruce?");
+    expect(buttonNamed(app, "Explicar este gráfico")).toBeUndefined();
+    expect(backend.history as string).not.toContain("AAAA");
+
+    // A follow-up about the same chart takes the image along, but not to another model.
+    const forms = app.findAll("form");
+    const form = forms[forms.length - 1];
+    await form.find("input").setValue("¿Y en 2025?");
+    await form.trigger("submit");
+    await settle();
+    expect(lastCall("ask_claude_code").args.image).toBe("AAAA");
+    await app.find("select.model").setValue("ollama:qwen3:4b-instruct");
+    await form.find("input").setValue("¿Y en 2019?");
+    await form.trigger("submit");
+    await settle();
+    const ollama = lastCall("ask_ollama").args.messages as { images?: string[] }[];
+    expect(ollama.some((message) => message.images)).toBe(false);
+  });
+
+  it("keeps the OCR with a text-only model and offers the models that can see", async () => {
+    const app = await open();
+    await snip("Ventas por trimestre");
+    await settle();
+    expect(lastPrompt()).toContain("Ventas por trimestre"); // The OCR text is explained as before.
+    await buttonNamed(app, "Explicar este gráfico").trigger("click");
+    expect(app.find(".chart").text()).toContain("solo lee texto");
+    expect(buttonNamed(app, "Enviar la imagen").attributes("disabled")).toBeDefined();
+    await app.find(".chart").trigger("submit"); // Even forced, a text-only model gets nothing.
+    await flushPromises();
+    expect(calls("ask_ollama").some((call) => JSON.stringify(call.args.messages).includes("AAAA"))).toBe(false);
+    await buttonNamed(app, "Usar Claude Haiku · suscripción").trigger("click");
+    expect(buttonNamed(app, "Enviar la imagen").attributes("disabled")).toBeUndefined();
+    await buttonNamed(app, "Cancelar").trigger("click");
+    expect(app.find(".chart").exists()).toBe(false);
+  });
+
+  it("sends the image to an Ollama model that can see, inside the first message", async () => {
+    backend.setup = { ...backend.setup, ollama_models: ["qwen3:4b-instruct", "qwen2.5vl:3b"], ollama_vision_models: ["qwen2.5vl:3b"] };
+    localStorage.setItem("xplainer.model", "ollama:qwen2.5vl:3b");
+    const app = await open();
+    await snip("");
+    expect(app.find(".notice").text()).toContain("No he leído texto en el recorte");
+    await buttonNamed(app, "Explicar este gráfico").trigger("click");
+    await app.find(".chart").trigger("submit");
+    await settle();
+    let messages = lastCall("ask_ollama").args.messages as { images?: string[] }[];
+    expect(messages[0].images).toEqual(["AAAA"]);
+    // A follow-up keeps the image on the chart's first message only.
+    const forms = app.findAll("form");
+    const form = forms[forms.length - 1];
+    await form.find("input").setValue("¿Y en 2025?");
+    await form.trigger("submit");
+    await settle();
+    messages = lastCall("ask_ollama").args.messages as { images?: string[] }[];
+    expect(messages.length).toBeGreaterThan(1);
+    expect(messages[0].images).toEqual(["AAAA"]);
+    expect(messages.slice(1).some((message) => message.images)).toBe(false);
+  });
+
+  it("does not offer a snip of an excluded window, even after a typed question or a late exclusion", async () => {
+    const app = await open();
+    await snip("Saldo 1.234 €", "Mi banco — Firefox");
+    await settle();
+    expect(buttonNamed(app, "Explicar este gráfico")).toBeUndefined();
+
+    // A snip with no text, then a typed question: a new topic, and the snip stays behind.
+    await snip("", "Mi banco — Firefox");
+    const forms = app.findAll("form");
+    const form = forms[forms.length - 1];
+    await form.find("input").setValue("¿Qué es un TAE?");
+    await form.trigger("submit");
+    await settle();
+    expect(buttonNamed(app, "Explicar este gráfico")).toBeUndefined();
+
+    // The window is excluded after the preview opened: nothing can be sent.
+    localStorage.setItem("xplainer.model", "claude");
+    await snip("Ventas", "Informe privado.pdf");
+    await settle();
+    await buttonNamed(app, "Explicar este gráfico").trigger("click");
+    await app.find('header button[title="Ajustes"]').trigger("click");
+    const excluded = app.findAll(".panel textarea").find((area) => (area.element as HTMLTextAreaElement).value.includes("banco"))!;
+    await excluded.setValue(`${(excluded.element as HTMLTextAreaElement).value}\nprivado`);
+    await app.find('header button[title="Ajustes"]').trigger("click");
+    expect(app.find(".chart").exists()).toBe(false);
+    expect(calls("ask_claude_code").some((call) => call.args.image)).toBe(false);
+  });
+
+  it("keeps the image to its own level: not deeper, back again on return, gone with a new selection", async () => {
+    localStorage.setItem("xplainer.model", "claude");
+    const app = await open();
+    await snip("Cuota de mercado");
+    await settle();
+    await buttonNamed(app, "Explicar este gráfico").trigger("click");
+    await app.find(".chart").trigger("submit");
+    await settle();
+    expect(lastCall("ask_claude_code").args.image).toBe("AAAA");
+
+    await emit("explain-deeper", { text: "cuota de mercado", window_title: "Xplainer" });
+    await settle();
+    expect(lastCall("ask_claude_code").args.image).toBeNull();
+
+    await app.find(".trail button").trigger("click");
+    const forms = app.findAll("form");
+    const form = forms[forms.length - 1];
+    await form.find("input").setValue("¿Y en 2025?");
+    await form.trigger("submit");
+    await settle();
+    expect(lastCall("ask_claude_code").args.image).toBe("AAAA");
+
+    await explain("TCP");
+    await settle();
+    expect(lastCall("ask_claude_code").args.image).toBeNull();
+    expect(buttonNamed(app, "Explicar este gráfico")).toBeUndefined();
+  });
+
+  it("offers no single-text actions in a chart conversation, and no chart before the first-run choice", async () => {
+    localStorage.setItem("xplainer.model", "claude");
+    const app = await open();
+    await snip("Cuota de mercado 2019 2025");
+    await settle();
+    await buttonNamed(app, "Explicar este gráfico").trigger("click");
+    await app.find(".chart").trigger("submit");
+    await settle();
+    for (const label of ["¿A qué se refiere?", "Comparar con otra selección", "Añadir al glosario", "Otro significado"]) {
+      expect(buttonNamed(app, label)).toBeUndefined();
+    }
+    wrapper!.unmount();
+
+    localStorage.removeItem("xplainer.onboarded");
+    backend.calls = [];
+    const first = await open();
+    await snip("Cuota de mercado");
+    expect(buttonNamed(first, "Explicar este gráfico")).toBeUndefined();
   });
 });

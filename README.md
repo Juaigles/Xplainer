@@ -37,7 +37,7 @@ Xplainer stays out of the way in the tray. Select the text, press <kbd>Alt</kbd>
 
 - **Explains anything you can select.** It adapts the structure to what you selected: a term gets a definition, an everyday analogy and a common confusion; code is walked through step by step; an error gets its likely cause and how to check it.
 - **Knows where you are.** A single word is ambiguous: *Negotiations* on a data platform is not haggling over a car. Xplainer reads the app, the page address and the lines around your selection to pick the right meaning, and shows you exactly what it sent.
-- **Text you can't select, too.** Press <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>, snip part of the screen (an image, a video, a locked PDF) and Xplainer reads it with the OCR built into Windows. Windows only.
+- **Text you can't select, too.** Press <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>, snip part of the screen (an image, a video, a locked PDF) and Xplainer reads it with the OCR built into Windows. For a chart, «Explicar este gráfico» sends the snip itself to a model that can see images, after showing you the exact image and the model. Windows only.
 - **Change the level in one click.** *Más simple*, *Más técnico* and *Otro significado* rephrase the last answer without typing.
 - **Go deeper without losing your place.** Select a word inside an answer to explain it as a new level. A trail (`TCP › handshake › SYN`) takes you back to any level.
 - **Suggested follow-ups.** Every answer ends with three questions you can ask with one click, or type your own.

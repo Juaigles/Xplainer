@@ -2,7 +2,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 
 const EFFORT = "low";
 
@@ -52,6 +52,8 @@ interface Selection {
   window_title: string;
   /** Only with Alt+X, and null when nothing useful was found. */
   context?: ScreenContext | null;
+  /** A screen snip, as base64 PNG. */
+  image?: string;
 }
 
 interface ChatEntry {
@@ -81,6 +83,13 @@ interface Level {
   history: Message[];
   note: SavedNote | null;
   compared: string[];
+  chart: Chart | null;
+}
+
+/** A chart conversation: the snip goes with every question, only to the model confirmed for it. */
+interface Chart {
+  image: string;
+  model: string;
 }
 
 /** A selected text and where it came from, waiting to be compared with another one. */
@@ -196,6 +205,14 @@ const glossaryNote = ref(stored(GLOSSARY_NOTE_KEY, ""));
 const glossaryDraft = ref<{ term: string; definition: string } | null>(null);
 const confirmNewSession = ref(false);
 const exporting = ref(false);
+/** The snip behind the conversation on screen, which can be explained as an image. */
+const snipImage = ref<string | null>(null);
+// The window the snip was taken from: its exclusion holds whatever the conversation becomes.
+let snipSource = "";
+/** «Explicar este gráfico» waiting for confirmation, with the reader's question. */
+const chartDraft = ref<{ question: string } | null>(null);
+/** Set while the conversation on screen is about a chart. */
+const chart = shallowRef<Chart | null>(null);
 
 /** The shortcuts this computer has: on Wayland none for explaining (the user binds one in the
  * desktop), and the snip only on Windows. Windows' until Rust says otherwise. */
@@ -214,6 +231,8 @@ interface Setup {
   ollama_installed: boolean;
   ollama_running: boolean;
   ollama_models: string[];
+  /** The Ollama models that can see images. */
+  ollama_vision_models: string[];
   clis: string[];
   /** Ollama can be installed from Xplainer with winget (Windows). */
   winget: boolean;
@@ -244,6 +263,14 @@ const models = computed<ModelOption[]>(() => [
     model: name,
   })),
 ]);
+
+/** Claude and Codex see images; an Ollama model only if it lists the vision capability. */
+function canSee(option: ModelOption): boolean {
+  return option.provider !== "ollama" || (setup.value?.ollama_vision_models ?? []).includes(option.model);
+}
+
+const selectedModel = computed(() => models.value.find((model) => model.id === selectedId.value));
+const visionModels = computed(() => models.value.filter(canSee));
 
 /** One answer in flight; `cancel` stops it in Rust. */
 interface Request {
@@ -574,7 +601,8 @@ const rephrasings = computed(() => {
   const last = chat.value[chat.value.length - 1];
   if (streaming.value || last?.role !== "assistant" || !answerText(last.text)) return [];
   // "Another meaning" only makes sense for a word or a short expression.
-  const shortTerm = !term.value.includes("\n") && term.value.split(/\s+/).length <= 4;
+  // A chart's title is no term with other meanings.
+  const shortTerm = !chart.value && !term.value.includes("\n") && term.value.split(/\s+/).length <= 4;
   return REPHRASINGS.filter((option) => shortTerm || !option.onlyShortTerms);
 });
 
@@ -639,7 +667,7 @@ function allowedScreen(windowTitle: string, screen: ScreenContext | null): Scree
 const canRefer = computed(() => {
   const words = term.value.trim().split(/\s+/).length;
   const phrase = !term.value.includes("\n") && words >= 2 && words <= 15;
-  return phrase && rephrasings.value.length > 0 && !trail.value.length && !comparedSources.value.length;
+  return phrase && rephrasings.value.length > 0 && !trail.value.length && !comparedSources.value.length && !chart.value;
 });
 
 /**
@@ -758,6 +786,30 @@ function compare() {
   });
 }
 
+function chartPrompt(question: string): string {
+  return `Explica el gráfico de la imagen. Esta vez no sigas la estructura de la primera explicación.
+Describe los ejes, sus unidades y las tendencias visibles que importan para la pregunta. Si una etiqueta no se lee o el recorte no incluye la leyenda, di qué falta en vez de suponerlo.
+Si dos series se cruzan, explica qué es igual en ese punto, en las unidades del gráfico, y no deduzcas una causa solo por el cruce.
+Pregunta: ${question || "¿Qué muestra este gráfico?"}`;
+}
+
+/**
+ * Sends the snip as an image, after the reader has seen it and the model that gets it, as a new
+ * conversation. Only to a model that can see images; the history keeps the text, not the image.
+ */
+function explainChart() {
+  const image = snipImage.value;
+  const option = selectedModel.value;
+  // The exclusion list may have changed since the offer was shown.
+  if (!image || !option || !canSee(option) || !chartDraft.value || isExcluded(snipSource)) return;
+  const question = chartDraft.value.question.trim();
+  // The chart's own conversation: the image goes with its questions, not as a new offer.
+  start({ text: "", window_title: snipSource });
+  chart.value = { image, model: option.id };
+  term.value = question ? `Gráfico: ${question}` : "Gráfico";
+  void ask(chartPrompt(question), question || undefined);
+}
+
 /** The first sentence of the explanation, without its number: a draft definition. */
 function oneLineDefinition(): string {
   const answer = chat.value.find((entry) => entry.role === "assistant");
@@ -865,6 +917,7 @@ async function answerWith(
   messages: Message[],
   onText: (delta: string) => void,
   request: Request,
+  image?: string,
 ): Promise<string> {
   let done = false;
   const onTextChannel = new Channel<string>();
@@ -880,6 +933,7 @@ async function answerWith(
       effort: EFFORT,
       system: SYSTEM_PROMPT,
       prompt: transcript(messages),
+      image: image ?? null,
     });
   } else if (option.provider === "codex") {
     // Codex runs through `cmd`, which cannot carry these multi-line instructions as an
@@ -888,9 +942,12 @@ async function answerWith(
       ...common,
       effort: EFFORT,
       prompt: `${SYSTEM_PROMPT}\n\n---\n\n${transcript(messages)}`,
+      image: image ?? null,
     });
   } else {
-    reply = await invoke<string>("ask_ollama", { ...common, system: SYSTEM_PROMPT, messages });
+    // The image goes with the chart's first question, which the model reads first.
+    const withImage = image ? messages.map((message, index) => (index === 0 ? { ...message, images: [image] } : message)) : messages;
+    reply = await invoke<string>("ask_ollama", { ...common, system: SYSTEM_PROMPT, messages: withImage });
   }
   done = true; // Ignore late chunks: the caller shows `reply`, the clean final text.
   return reply;
@@ -947,7 +1004,9 @@ async function ask(content: string, shown?: string, sentOnce?: (option: ModelOpt
   try {
     const messages = [...conversation];
     if (sentOnce) messages[messages.length - 1] = { role: "user", content: sentOnce(option) };
-    const reply = await answerWith(option, messages, onText, request);
+    // The snip goes only to the model it was confirmed for.
+    const image = chart.value?.model === option.id ? chart.value.image : undefined;
+    const reply = await answerWith(option, messages, onText, request, image);
     if (request.aborted) return;
     // A CLI may retry a failed stream and repeat or drop chunks; the final text is the clean one.
     answer.text = reply;
@@ -978,6 +1037,7 @@ function interrupt() {
   view.value = "chat";
   glossaryDraft.value = null;
   paragraphDraft.value = null;
+  chartDraft.value = null;
 }
 
 function start(selection: Selection) {
@@ -993,6 +1053,9 @@ function start(selection: Selection) {
   comparedSources.value = [];
   inheritedSources = [];
   contextModel = "";
+  snipImage.value = selection.image ?? null;
+  snipSource = selection.window_title;
+  chart.value = null;
   addedParagraph.value = "";
   sentContext.value = [];
   term.value = selection.text.trim();
@@ -1013,8 +1076,9 @@ function explainDeeper(text: string) {
   if (!term.value) return start({ text: selected, window_title: "" });
   const parent = term.value;
   interrupt();
-  trail.value.push({ id: conversationId, term: parent, chat: chat.value, history, note: note.value, compared: comparedSources.value });
+  trail.value.push({ id: conversationId, term: parent, chat: chat.value, history, note: note.value, compared: comparedSources.value, chart: chart.value });
   comparedSources.value = [];
+  chart.value = null; // A word of the answer is text: the snip stays with the chart's level.
   history = [];
   chat.value = [];
   note.value = null;
@@ -1034,6 +1098,7 @@ function goBack(index: number) {
   history = level.history;
   note.value = level.note;
   comparedSources.value = level.compared;
+  chart.value = level.chart;
 }
 
 /** Whether a word of the excluded list appears, as a whole word, in the window title. */
@@ -1107,6 +1172,8 @@ function openEntry(entry: HistoryEntry) {
   // The window's text belongs to the conversation it was read for, not to this one.
   sourceScreen = null;
   contextModel = "";
+  snipImage.value = null;
+  chart.value = null;
   comparing.value = null;
   comparedSources.value = entry.compared ?? [];
   inheritedSources = entry.inherited ?? [];
@@ -1237,6 +1304,7 @@ async function submit() {
   if (history.length === 0) {
     term.value = text;
     source = "";
+    snipImage.value = null; // A typed question is another topic: the snip stays behind.
     sentContext.value = [];
     conversationId = Date.now();
     void ask(firstPrompt(text, []));
@@ -1487,6 +1555,9 @@ onUnmounted(() => {
           </template>
         </template>
       </div>
+      <p v-else-if="!term && !onboarding && snipImage" class="notice">
+        No he leído texto en el recorte. Si es un gráfico, explícalo como imagen, o escribe abajo qué quieres saber.
+      </p>
       <p v-else-if="!term && !onboarding" class="notice">
         Selecciona un texto en cualquier app y pulsa {{ explainKey }}, o escribe abajo qué quieres que te explique.
         <template v-if="shortcuts.snip">
@@ -1528,10 +1599,10 @@ onUnmounted(() => {
           {{ option.label }}
         </button>
         <button v-if="canRefer" @click="askRefer">{{ REFER_LABEL }}</button>
-        <button v-if="!comparedSources.length && !trail.length && !comparing" @click="startComparison">
+        <button v-if="!comparedSources.length && !trail.length && !comparing && !chart" @click="startComparison">
           Comparar con otra selección
         </button>
-        <button v-if="!comparedSources.length" :disabled="inGlossary" @click="draftGlossaryEntry">
+        <button v-if="!comparedSources.length && !chart" :disabled="inGlossary" @click="draftGlossaryEntry">
           {{ inGlossary ? "En el glosario ✓" : "Añadir al glosario" }}
         </button>
         <button class="save" :title="note?.path ?? 'Guardar la conversación como nota .md'" @click="saveNote">
@@ -1545,6 +1616,37 @@ onUnmounted(() => {
         <span>
           <button :disabled="!glossaryDraft.term.trim()">Guardar</button>
           <button type="button" class="outline" @click="glossaryDraft = null">Cancelar</button>
+        </span>
+      </form>
+
+      <button
+        v-if="snipImage && !chartDraft && ready && !onboarding && !isExcluded(snipSource)"
+        class="outline chart-start"
+        @click="chartDraft = { question: '' }"
+      >
+        Explicar este gráfico
+      </button>
+
+      <form v-if="chartDraft && snipImage && !isExcluded(snipSource)" class="chart" @submit.prevent="explainChart">
+        <img :src="`data:image/png;base64,${snipImage}`" alt="El recorte que se enviará" />
+        <p v-if="selectedModel && canSee(selectedModel)" class="notice">
+          Se enviará esta imagen a {{ selectedModel.label }}. No se guarda en el historial.
+        </p>
+        <template v-else>
+          <p class="notice">
+            {{ selectedModel?.label ?? "Este modelo" }} solo lee texto: no puede ver la imagen. Elige uno que lea
+            imágenes o sigue con el texto reconocido (OCR).
+          </p>
+          <span v-if="visionModels.length">
+            <button v-for="option in visionModels" :key="option.id" type="button" class="outline" @click="selectedId = option.id">
+              Usar {{ option.label }}
+            </button>
+          </span>
+        </template>
+        <input v-model="chartDraft.question" aria-label="Pregunta sobre el gráfico" placeholder="¿Qué quieres saber? (opcional)" />
+        <span>
+          <button :disabled="!selectedModel || !canSee(selectedModel) || streaming">Enviar la imagen</button>
+          <button type="button" class="outline" @click="chartDraft = null">Cancelar</button>
         </span>
       </form>
 
@@ -1908,6 +2010,7 @@ header {
 
 .paragraph,
 .glossary-draft,
+.chart,
 .compare {
   display: flex;
   flex-direction: column;
@@ -1924,6 +2027,7 @@ header {
 }
 
 .paragraph textarea,
+.chart input,
 .glossary-draft input {
   padding: 6px 10px;
   border: 1px solid var(--border);
@@ -1934,12 +2038,14 @@ header {
 }
 
 .compare span,
+.chart span,
 .glossary-draft span {
   display: flex;
   gap: 6px;
 }
 
 .compare button,
+.chart button,
 .glossary-draft button,
 .paragraph button {
   align-self: flex-start;
@@ -1953,10 +2059,35 @@ header {
 }
 
 .compare button.outline,
+.chart button.outline,
 .glossary-draft button.outline {
   border: 1px solid var(--accent);
   background: none;
   color: var(--accent);
+}
+
+.chart img {
+  max-width: 100%;
+  max-height: 200px;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.chart button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.chart-start {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
 }
 
 .excerpt {

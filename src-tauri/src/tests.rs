@@ -83,7 +83,7 @@ fn the_clis_run_isolated_and_bill_the_subscription() {
     assert!(!claude_args.contains(&"--bare".to_string()));
     assert!(removes_env(&claude, "ANTHROPIC_API_KEY") && removes_env(&claude, "ANTHROPIC_AUTH_TOKEN"));
 
-    let codex = codex_command("gpt-5.6-luna", "low").unwrap();
+    let codex = codex_command("gpt-5.6-luna", "low", None).unwrap();
     let codex_args = args(&codex).join(" ");
     for flag in [
         "--ignore-user-config", "--ignore-rules", "-s read-only", "--disable shell_tool", "--disable apps",
@@ -92,7 +92,57 @@ fn the_clis_run_isolated_and_bill_the_subscription() {
         assert!(codex_args.contains(flag), "{flag} missing: {codex_args}");
     }
     assert!(removes_env(&codex, "CODEX_API_KEY"));
-    assert!(codex_command("gpt & calc", "low").is_err(), "a model name cannot inject a command");
+    assert!(codex_command("gpt & calc", "low", None).is_err(), "a model name cannot inject a command");
+}
+
+#[test]
+fn an_image_goes_to_each_model_as_it_takes_it() {
+    // Claude: one stream-json user message with the image first and then the question.
+    let (plain, input) = claude_request("claude-haiku-5-5", "low", "Explica.", "¿Qué muestra?", None);
+    assert!(!args(&plain).contains(&"--input-format".to_string()));
+    assert_eq!(input, "¿Qué muestra?");
+    let (command, line) = claude_request("claude-haiku-5-5", "low", "Explica.", "¿Qué muestra?", Some("iVBORw0KGgo="));
+    let at = args(&command).iter().position(|arg| arg == "--input-format").expect("--input-format");
+    assert_eq!(args(&command)[at + 1], "stream-json");
+    assert!(line.ends_with('\n'));
+    let message: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(message["type"], "user");
+    let content = &message["message"]["content"];
+    assert_eq!(content[0]["source"], json!({ "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" }));
+    assert_eq!(content[1], json!({ "type": "text", "text": "¿Qué muestra?" }));
+
+    // Codex: a file, before the prompt read from stdin, and never a path `cmd` would interpret.
+    let codex = codex_command("gpt-5.6-luna", "low", Some(Path::new("/tmp/xplainer-7.png"))).unwrap();
+    let codex_args = args(&codex);
+    let at = codex_args.iter().position(|arg| arg == "--image=/tmp/xplainer-7.png").expect("--image");
+    assert!(codex_args.iter().position(|arg| arg == "exec").unwrap() < at, "--image is an option of exec");
+    assert_eq!(codex_args.last().unwrap(), "-");
+    assert_eq!(codex_args.iter().filter(|arg| *arg == "-").count(), 1, "the prompt comes from stdin, not as an image");
+    assert!(codex_command("gpt-5.6-luna", "low", Some(Path::new("C:\\a&calc\\x.png"))).is_err());
+
+    // The file holds the decoded PNG.
+    let file = image_file(u64::MAX, "iVBORw0KGgo=").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"\x89PNG\r\n\x1a\n");
+    assert!(image_file(u64::MAX, "iVBORw0KGgo=").is_err(), "never writes over an existing file");
+    std::fs::remove_file(file).unwrap();
+    assert!(image_file(u64::MAX, "no es base64!").is_err());
+
+    // Ollama: the images go inside the message, only when there are any.
+    let with: ChatMessage = serde_json::from_value(json!({ "role": "user", "content": "¿Y?", "images": ["AAAA"] })).unwrap();
+    assert_eq!(ollama_message(&with), json!({ "role": "user", "content": "¿Y?", "images": ["AAAA"] }));
+    let without: ChatMessage = serde_json::from_value(json!({ "role": "user", "content": "¿Y?" })).unwrap();
+    assert_eq!(ollama_message(&without), json!({ "role": "user", "content": "¿Y?" }));
+}
+
+#[test]
+fn only_models_that_can_see_are_offered_for_images() {
+    let tags = json!({ "models": [
+        { "name": "qwen2.5vl:3b", "capabilities": ["completion", "vision"] },
+        { "name": "qwen3:4b-instruct", "capabilities": ["completion"] },
+        { "name": "old-ollama-model" },
+    ] });
+    assert_eq!(vision_models(&tags), ["qwen2.5vl:3b"]);
+    assert!(vision_models(&json!({})).is_empty());
 }
 
 // --- Claude Code events -----------------------------------------------------------------------
@@ -439,12 +489,51 @@ fn real_claude_answers() {
 #[test]
 #[ignore]
 fn real_codex_answers() {
-    let command = codex_command("gpt-5.6-luna", "low").unwrap();
+    let command = codex_command("gpt-5.6-luna", "low", None).unwrap();
     let answer = run_cli(&Answers::default(), 1, command, "Responde en una frase: ¿qué es TCP?", "Codex", |event, outcome| {
         on_codex_event(event, outcome, &mut |_| {})
     });
     println!("{answer:?}");
     assert!(answer.is_ok_and(|text| !text.trim().is_empty()));
+}
+
+/// A two-series chart that crosses at 50 % in 2022: the explanation must say what is equal there.
+fn chart_question() -> (String, &'static str) {
+    use base64::Engine;
+    let png = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chart-crossing.png")).unwrap();
+    (
+        base64::engine::general_purpose::STANDARD.encode(png),
+        // The instruction the popup's chart prompt gives, in short.
+        "Si dos series se cruzan, explica qué es igual en ese punto, en las unidades del gráfico, y no deduzcas una causa solo por el cruce. Pregunta: ¿Qué significa el cruce? Responde en dos frases.",
+    )
+}
+
+/// The `claude -p` call the app makes for a chart: the image goes by stdin as stream-json.
+#[test]
+#[ignore]
+fn real_claude_sees_a_chart() {
+    let (image, question) = chart_question();
+    let (command, input) = claude_request("claude-haiku-5-5", "low", "Responde en español.", question, Some(&image));
+    let answer = run_cli(&Answers::default(), 1, command, &input, "Claude Code", |event, outcome| {
+        on_claude_event(event, outcome, &mut |_| {})
+    });
+    println!("{answer:?}");
+    assert!(answer.is_ok_and(|text| text.contains("50")));
+}
+
+/// The `codex exec` call the app makes for a chart: the image goes as a file.
+#[test]
+#[ignore]
+fn real_codex_sees_a_chart() {
+    let (image, question) = chart_question();
+    let file = image_file(2, &image).unwrap();
+    let command = codex_command("gpt-5.6-luna", "low", Some(&file)).unwrap();
+    let answer = run_cli(&Answers::default(), 2, command, question, "Codex", |event, outcome| {
+        on_codex_event(event, outcome, &mut |_| {})
+    });
+    std::fs::remove_file(file).unwrap();
+    println!("{answer:?}");
+    assert!(answer.is_ok_and(|text| text.contains("50")));
 }
 
 /// A real answer from the first local Ollama model, or `XPLAINER_OLLAMA_MODEL`.
@@ -453,11 +542,11 @@ fn real_codex_answers() {
 fn real_ollama_answers() {
     let model = std::env::var("XPLAINER_OLLAMA_MODEL")
         .ok()
-        .or_else(|| fetch_ollama_models()?.into_iter().find(|name| !name.contains("cloud")))
+        .or_else(|| chat_models(&fetch_ollama_tags()?)?.into_iter().find(|name| !name.contains("cloud")))
         .expect("Ollama running with a local model");
     let answers = Answers::default();
     answers.begin(1).unwrap();
-    let messages = [ChatMessage { role: "user".into(), content: "Responde solo: TCP es un protocolo.".into() }];
+    let messages = [ChatMessage { role: "user".into(), content: "Responde solo: TCP es un protocolo.".into(), images: None }];
     let answer = run_ollama(&answers, 1, &model, "Responde en una frase.", &messages, |_| {});
     println!("{model}: {answer:?}");
     assert!(answer.is_ok_and(|text| text.contains("TCP")));
