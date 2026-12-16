@@ -591,7 +591,13 @@ describe("explaining", () => {
     await explain("TCP");
     await settle();
     const labels = () => app.findAll(".rephrasings button").map((button) => button.text());
-    expect(labels()).toEqual(["Más simple", "Más técnico", "Otro significado", "Guardar nota"]);
+    expect(labels()).toEqual([
+      "Más simple",
+      "Más técnico",
+      "Otro significado",
+      "Comparar con otra selección",
+      "Guardar nota",
+    ]);
     await buttonNamed(app, "Más simple").trigger("click");
     await settle();
     expect(lastPrompt()).toBe("Explícamelo de forma más simple, como si no supiera nada del tema.");
@@ -599,7 +605,7 @@ describe("explaining", () => {
 
     await explain("watch(() => route.params.id, async (id) => {\n  user.value = await fetchUser(id)\n})");
     await settle();
-    expect(labels()).toEqual(["Más simple", "Más técnico", "Guardar nota"]);
+    expect(labels()).toEqual(["Más simple", "Más técnico", "Comparar con otra selección", "Guardar nota"]);
   });
 
   it("says the local model is loading, and only then", async () => {
@@ -873,5 +879,117 @@ describe("notes", () => {
     const second = calls("save_note")[1].args;
     expect(second.existing).toBe("C:\\Notas\\TCP.md");
     expect(second.content).toContain("## Más simple");
+  });
+});
+
+describe("comparing two selections", () => {
+  it("keeps the first text, shows both before sending and compares them with each window's context", async () => {
+    const app = await open();
+    await explain("autenticación", "Docs API — Firefox", { app: "firefox", url: "https://docs.example.com/auth", around: "Login" });
+    await settle();
+    await buttonNamed(app, "Comparar con otra selección").trigger("click");
+    expect(app.find(".compare").text()).toContain("autenticación");
+    expect(app.find(".compare").text()).toContain("Selecciona el segundo texto");
+
+    const asked = calls("ask_ollama").length;
+    await explain("autorización", "Permisos — Firefox", { app: "firefox", url: "https://docs.example.com/perm", around: "Roles" });
+    expect(calls("ask_ollama")).toHaveLength(asked); // Not sent before the reader sees it.
+    expect(app.find(".compare").text()).toContain("autorización");
+
+    await buttonNamed(app, "Cambiar el texto 2").trigger("click");
+    await explain("permisos", "Permisos — Firefox", { app: "firefox", url: "https://docs.example.com/perm", around: "Roles" });
+    await buttonNamed(app, "Comparar").trigger("click");
+    await settle();
+    const prompt = lastPrompt();
+    expect(prompt).toContain("<seleccion1>\nautenticación\n</seleccion1>");
+    expect(prompt).toContain("<seleccion2>\npermisos\n</seleccion2>");
+    expect(prompt).toContain("Texto de alrededor:\nLogin");
+    expect(prompt).toContain("Texto de alrededor:\nRoles");
+    expect(prompt).toContain("ejemplo concreto");
+    expect(app.find(".term").text()).toBe("autenticación ↔ permisos");
+    expect(app.find(".compare").exists()).toBe(false);
+  });
+
+  it("applies the exclusions to each window on its own, and cancels", async () => {
+    const app = await open();
+    await explain("saldo", "Mi banco — Firefox", { app: "firefox", url: "https://bank.example", around: "Cuenta 1234" });
+    await settle();
+    await buttonNamed(app, "Comparar con otra selección").trigger("click");
+    await buttonNamed(app, "Cancelar").trigger("click");
+    expect(app.find(".compare").exists()).toBe(false);
+
+    await buttonNamed(app, "Comparar con otra selección").trigger("click");
+    await explain("balance", "Contabilidad — Firefox", { app: "firefox", url: "https://wiki.example", around: "Activo" });
+    await buttonNamed(app, "Comparar").trigger("click");
+    await settle();
+    expect(lastPrompt()).not.toContain("Cuenta 1234");
+    expect(lastPrompt()).toContain("Activo");
+    // One of the windows is excluded: the comparison is not saved.
+    expect(backend.history as string).not.toContain("balance");
+  });
+
+  it("keeps the second window's exclusion in the prompt, deeper levels and a comparison reopened later", async () => {
+    const app = await open();
+    await explain("autenticación", "Docs — Firefox", { app: "firefox", url: "https://docs.example.com/auth", around: "Login" });
+    await settle();
+    const saved = backend.history as string;
+    await buttonNamed(app, "Comparar con otra selección").trigger("click");
+    await explain("saldo", "Mi banco — Firefox", { app: "firefox", url: "https://bank.example", around: "Cuenta 1234" });
+    await buttonNamed(app, "Comparar").trigger("click");
+    await settle();
+    expect(lastPrompt()).not.toContain("Cuenta 1234");
+    expect(lastPrompt()).toContain("Login");
+    expect(backend.history).toBe(saved);
+
+    // A word of the comparison explained one level deeper still comes from the excluded window.
+    await emit("explain-deeper", { text: "Ejemplo", window_title: "Xplainer" });
+    await settle();
+    expect(lastPrompt()).toContain("saldo");
+    expect(backend.history).toBe(saved);
+
+    // Reopened from the history, a comparison checks both windows again and offers no single-text actions.
+    wrapper!.unmount();
+    backend.calls = [];
+    backend.history = JSON.stringify([
+      {
+        id: 1,
+        date: "2026-11-08T10:00:00Z",
+        term: "a ↔ b",
+        source: "Docs — Firefox",
+        compared: ["Mi banco — Firefox"],
+        messages: [
+          { role: "user", content: "Compara estos dos textos que he seleccionado.\n<seleccion1>\na\n</seleccion1>\n<seleccion2>\nb\n</seleccion2>" },
+          { role: "assistant", content: "Son distintos." },
+        ],
+      },
+    ]);
+    const reopened = await open();
+    const before = backend.history;
+    await reopened.find('header button[title="Historial"]').trigger("click");
+    await reopened.find(".entry").trigger("click");
+    expect(buttonNamed(reopened, "Comparar con otra selección")).toBeUndefined();
+    const forms = reopened.findAll("form");
+    const form = forms[forms.length - 1];
+    await form.find("input").setValue("¿Y en la práctica?");
+    await form.trigger("submit");
+    await settle();
+    expect(backend.history).toBe(before);
+  });
+
+  it("saves a comparison's two texts whole in its note", async () => {
+    localStorage.setItem("xplainer.notesFolder", "C:\\Notas");
+    const app = await open();
+    const first = "La autenticación comprueba quién eres antes de dejarte entrar en el sistema";
+    await explain(first, "Docs — Firefox");
+    await settle();
+    await buttonNamed(app, "Comparar con otra selección").trigger("click");
+    await explain("autorización", "Permisos — Firefox");
+    await buttonNamed(app, "Comparar").trigger("click");
+    await settle();
+    await buttonNamed(app, "Guardar nota").trigger("click");
+    await flushPromises();
+    const content = calls("save_note")[0].args.content as string;
+    expect(content).toContain(`**Texto 1**\n\n> ${first}`);
+    expect(content).toContain("**Texto 2**\n\n> autorización");
   });
 });

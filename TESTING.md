@@ -121,6 +121,11 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **L7.** Alt+X en X11 y `xplainer --explain` en Wayland abren el recuadro con la palabra seleccionada. A mano en WSLg, con `xdotool`.
 - **L8.** Sin probar: un escritorio GNOME o KDE real, la bandeja, "Iniciar con la sesión" desde el AppImage, y Chrome o Firefox con la accesibilidad activa.
 
+### 13 · Comparar dos selecciones
+- **CO1.** «Comparar con otra selección» guarda el primer texto; el segundo llega con el atajo y se ven los dos antes de enviar. Se puede cambiar el segundo o cancelar. Test de frontend: "keeps the first text, shows both before sending and compares them with each window's context".
+- **CO2.** Cada texto lleva el contexto de su ventana, y las exclusiones se aplican a cada ventana por separado: en la pregunta, en el historial, en los niveles más profundos y al reabrir la comparación. Tests de frontend: "applies the exclusions to each window on its own, and cancels" y "keeps the second window's exclusion in the prompt, deeper levels and a comparison reopened later".
+- **CO3.** La nota de una comparación guarda los dos textos enteros. Test de frontend: "saves a comparison's two texts whole in its note".
+
 ## Prueba de humo del ejecutable final
 
 Con `src-tauri/target/release/xplainer.exe` y sin otra copia abierta (ni Xplanator ni Explicador, que comparten Alt+X):

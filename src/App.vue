@@ -78,6 +78,14 @@ interface Level {
   chat: ChatEntry[];
   history: Message[];
   note: SavedNote | null;
+  compared: string[];
+}
+
+/** A selected text and where it came from, waiting to be compared with another one. */
+interface Excerpt {
+  text: string;
+  source: string;
+  screen: ScreenContext | null;
 }
 
 /** One conversation in the history file, rewritten after each answer. */
@@ -87,6 +95,10 @@ interface HistoryEntry {
   term: string;
   source: string;
   messages: Message[];
+  /** A comparison's other windows. */
+  compared?: string[];
+  /** The windows of the levels above, for a deeper level: their exclusions still apply. */
+  inherited?: string[];
 }
 
 /** A model in the selector: Claude and Codex use your subscriptions; Ollama models are free. */
@@ -152,6 +164,10 @@ const screenContextEnabled = ref(stored(SCREEN_CONTEXT_KEY, "true") === "true");
 const sentContext = ref<string[]>([]);
 /** "chrome · example.com": where `sentContext` came from. */
 const contextLabel = ref("");
+/** «Comparar con otra selección»: the first text, and the second once the reader selects it. */
+const comparing = ref<{ first: Excerpt; second: Excerpt | null } | null>(null);
+/** The other windows a comparison on screen came from: their exclusions apply too. */
+const comparedSources = ref<string[]>([]);
 
 /** The shortcuts this computer has: on Wayland none for explaining (the user binds one in the
  * desktop), and the snip only on Windows. Windows' until Rust says otherwise. */
@@ -214,6 +230,8 @@ let history: Message[] = [];
 let source = "";
 // What surrounds the selection, as Rust read it; the settings are applied when it is sent.
 let sourceScreen: ScreenContext | null = null;
+// The windows of the levels above a conversation reopened from the history.
+let inheritedSources: string[] = [];
 // Identifies the conversation on screen in the history.
 let conversationId = Date.now();
 // Until the history file is read, writing it could wipe what it holds.
@@ -554,8 +572,7 @@ function contextLines(windowTitle: string, screen: ScreenContext | null): string
 
 /** The first question as sent, with only the context the settings allow at that moment. */
 function sentFirstQuestion(): string {
-  // The window's text stays on this computer when the setting is off or the window is excluded.
-  const screen = screenContextEnabled.value && !isExcluded(source) ? sourceScreen : null;
+  const screen = allowedScreen(source, sourceScreen);
   const context = contextLines(source, screen);
   sentContext.value = screen ? context : [];
   contextLabel.value = screen ? [screen.app, hostOf(screen.url)].filter(Boolean).join(" · ") : "";
@@ -569,6 +586,62 @@ function sentFirstQuestion(): string {
  */
 function askFirstQuestion() {
   void ask(firstPrompt(term.value, contextLines(source, null)), undefined, sentFirstQuestion);
+}
+
+/** The window's text stays on this computer when the setting is off or the window is excluded. */
+function allowedScreen(windowTitle: string, screen: ScreenContext | null): ScreenContext | null {
+  return screenContextEnabled.value && !isExcluded(windowTitle) ? screen : null;
+}
+
+/** Keeps this text to compare it with the next one the reader selects. */
+function startComparison() {
+  comparing.value = { first: { text: term.value, source, screen: sourceScreen }, second: null };
+}
+
+/** While comparing, the shortcut brings the second text instead of starting a new explanation. */
+function onExplain(selection: Selection) {
+  if (!comparing.value) return start(selection);
+  view.value = "chat";
+  const text = selection.text.trim();
+  if (!text) {
+    error.value = `No ha llegado ningún texto. Selecciona el segundo y pulsa ${explainKey.value}.`;
+    return;
+  }
+  error.value = "";
+  comparing.value.second = { text, source: selection.window_title, screen: selection.context ?? null };
+}
+
+function shortOf(text: string): string {
+  const line = text.split("\n")[0].trim();
+  return line.length > 40 ? `${line.slice(0, 39)}…` : line;
+}
+
+/** Each text carries its own window's context, as the settings allow for that window. */
+function comparePrompt(first: Excerpt, second: Excerpt, withContext: boolean): string {
+  const part = (n: number, excerpt: Excerpt) => {
+    const context = contextLines(excerpt.source, withContext ? allowedScreen(excerpt.source, excerpt.screen) : null);
+    const block = context.length ? `\n<contexto${n}>\n${context.map(inert).join("\n")}\n</contexto${n}>` : "";
+    return `<seleccion${n}>\n${excerpt.text}\n</seleccion${n}>${block}`;
+  };
+  return `Compara estos dos textos que he seleccionado. Esta vez no sigas la estructura de la primera explicación: en menos de 150 palabras, explica en qué se diferencian (o si en el fondo son lo mismo) y da un ejemplo concreto en el que la diferencia importe.\n${part(1, first)}\n${part(2, second)}`;
+}
+
+/** Sends both texts as a new conversation, after the reader has seen them. */
+function compare() {
+  const pair = comparing.value;
+  if (!pair?.second) return;
+  const { first, second } = pair;
+  start({ text: "", window_title: first.source });
+  term.value = `${shortOf(first.text)} ↔ ${shortOf(second.text)}`;
+  comparedSources.value = [second.source];
+  void ask(comparePrompt(first, second, false), undefined, () => {
+    const screens = [first, second].map((excerpt) => allowedScreen(excerpt.source, excerpt.screen));
+    sentContext.value = [first, second].flatMap((excerpt, index) =>
+      screens[index] ? [`— Texto ${index + 1} —`, ...contextLines(excerpt.source, screens[index])] : [],
+    );
+    contextLabel.value = "dos selecciones";
+    return comparePrompt(first, second, true);
+  });
 }
 
 function hostOf(url: string): string {
@@ -723,6 +796,9 @@ function start(selection: Selection) {
   conversationId = Date.now();
   source = selection.window_title;
   sourceScreen = selection.context ?? null;
+  comparing.value = null;
+  comparedSources.value = [];
+  inheritedSources = [];
   sentContext.value = [];
   term.value = selection.text.trim();
   if (!ready.value) {
@@ -742,7 +818,8 @@ function explainDeeper(text: string) {
   if (!term.value) return start({ text: selected, window_title: "" });
   const parent = term.value;
   interrupt();
-  trail.value.push({ id: conversationId, term: parent, chat: chat.value, history, note: note.value });
+  trail.value.push({ id: conversationId, term: parent, chat: chat.value, history, note: note.value, compared: comparedSources.value });
+  comparedSources.value = [];
   history = [];
   chat.value = [];
   note.value = null;
@@ -761,6 +838,7 @@ function goBack(index: number) {
   chat.value = level.chat;
   history = level.history;
   note.value = level.note;
+  comparedSources.value = level.compared;
 }
 
 /** Whether a word of the excluded list appears, as a whole word, in the window title. */
@@ -783,10 +861,18 @@ function saveHistory() {
   });
 }
 
-/** Saves the conversation on screen, newest first, unless history is paused or the window excluded. */
+/** The other windows behind the conversation on screen: a comparison's and those of the levels above. */
+function aboveSources(): string[] {
+  return [...trail.value.flatMap((level) => level.compared), ...inheritedSources];
+}
+
+/** Saves the conversation on screen, newest first, unless history is paused or a window excluded. */
 function recordHistory() {
-  if (!historyEnabled.value || isExcluded(source)) return;
-  const entry = { id: conversationId, date: new Date().toISOString(), term: term.value, source, messages: [...history] };
+  const inherited = aboveSources();
+  if (!historyEnabled.value || [source, ...comparedSources.value, ...inherited].some(isExcluded)) return;
+  const entry: HistoryEntry = { id: conversationId, date: new Date().toISOString(), term: term.value, source, messages: [...history] };
+  if (comparedSources.value.length) entry.compared = [...comparedSources.value];
+  if (inherited.length) entry.inherited = inherited;
   entries.value = [entry, ...entries.value.filter((old) => old.id !== entry.id)].slice(0, HISTORY_LIMIT);
   saveHistory();
 }
@@ -823,6 +909,11 @@ function openEntry(entry: HistoryEntry) {
   note.value = null;
   conversationId = entry.id;
   source = entry.source;
+  // The window's text belongs to the conversation it was read for, not to this one.
+  sourceScreen = null;
+  comparing.value = null;
+  comparedSources.value = entry.compared ?? [];
+  inheritedSources = entry.inherited ?? [];
   term.value = entry.term;
   history = [...entry.messages];
   // The first message is the hidden prompt with the selection; quick follow-ups show their label.
@@ -868,6 +959,13 @@ function noteMarkdown(): string {
   // The file name holds only the first line: code, errors and long text go whole into the note.
   if (term.value.includes("\n")) parts.push("```\n" + term.value + "\n```");
   else if (term.value.length > 60) parts.push(`> ${term.value}`);
+  // A comparison's title holds only the start of each text: the note keeps them whole.
+  if (comparedSources.value.length) {
+    [1, 2].forEach((n) => {
+      const text = new RegExp(`<seleccion${n}>\\n([\\s\\S]*?)\\n</seleccion${n}>`).exec(history[0]?.content ?? "")?.[1];
+      if (text) parts.push(`**Texto ${n}**\n\n${text.replace(/^/gm, "> ")}`);
+    });
+  }
   for (const entry of chat.value) {
     parts.push(entry.role === "user" ? `## ${entry.text}` : answerText(entry.text));
   }
@@ -952,6 +1050,7 @@ async function submit() {
 
 function close() {
   cancelCurrent();
+  comparing.value = null; // Reopened later, the popup must not still be waiting for a second text.
   void getCurrentWindow().hide();
 }
 
@@ -972,7 +1071,7 @@ let unlistenSnipFailed: UnlistenFn | undefined;
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   // Listen first: a shortcut pressed while Ollama is slow to answer must not be lost.
-  unlistenExplain = await listen<Selection>("explain", (event) => start(event.payload));
+  unlistenExplain = await listen<Selection>("explain", (event) => onExplain(event.payload));
   // The shortcut pressed inside this popup, on a word of an answer. Linux sends no text: the
   // popup reads its own selection, which Wayland would not let Rust read.
   unlistenDeeper = await listen<Selection>("explain-deeper", (event) =>
@@ -1085,7 +1184,9 @@ onUnmounted(() => {
     <details v-if="sentContext.length && !trail.length" v-show="view === 'chat'" class="context">
       <summary>Contexto: {{ contextLabel || "ventana" }}</summary>
       <pre>{{ sentContext.join("\n") }}</pre>
-      <button class="outline" @click="start({ text: term, window_title: source })">Repetir sin contexto</button>
+      <button v-if="!comparedSources.length" class="outline" @click="start({ text: term, window_title: source })">
+        Repetir sin contexto
+      </button>
     </details>
 
     <section v-show="view === 'chat'" ref="body" class="body" @mouseup="onBodyMouseup">
@@ -1180,9 +1281,31 @@ onUnmounted(() => {
         <button v-for="option in rephrasings" :key="option.label" @click="ask(option.prompt, option.label)">
           {{ option.label }}
         </button>
+        <button v-if="!comparedSources.length && !trail.length && !comparing" @click="startComparison">
+          Comparar con otra selección
+        </button>
         <button class="save" :title="note?.path ?? 'Guardar la conversación como nota .md'" @click="saveNote">
           {{ noteLabel }}
         </button>
+      </div>
+
+      <div v-if="comparing" class="compare">
+        <p class="excerpt">
+          <span class="notice">Texto 1{{ comparing.first.source ? ` · ${comparing.first.source}` : "" }}</span>
+          {{ comparing.first.text }}
+        </p>
+        <p v-if="comparing.second" class="excerpt">
+          <span class="notice">Texto 2{{ comparing.second.source ? ` · ${comparing.second.source}` : "" }}</span>
+          {{ comparing.second.text }}
+        </p>
+        <p v-else class="notice">
+          Selecciona el segundo texto, en esta u otra ventana, y pulsa {{ explainKey }}. Lo verás aquí antes de enviarlo.
+        </p>
+        <span>
+          <button v-if="comparing.second" @click="compare">Comparar</button>
+          <button v-if="comparing.second" class="outline" @click="comparing.second = null">Cambiar el texto 2</button>
+          <button class="outline" @click="comparing = null">Cancelar</button>
+        </span>
       </div>
 
       <div v-if="suggestions.length" class="suggestions">
@@ -1517,6 +1640,47 @@ header {
 .rephrasings .save {
   margin-left: auto;
   color: var(--accent);
+}
+
+.compare {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.compare span {
+  display: flex;
+  gap: 6px;
+}
+
+.compare button {
+  align-self: flex-start;
+  padding: 4px 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.compare button.outline {
+  border: 1px solid var(--accent);
+  background: none;
+  color: var(--accent);
+}
+
+.excerpt {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  max-height: 6em;
+  overflow: auto;
+  white-space: pre-wrap;
 }
 
 .setup {
