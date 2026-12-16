@@ -132,6 +132,12 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **RE3.** Respeta el ajuste de contexto, la lista de exclusión y el modelo: el texto de la ventana no va a un modelo elegido después de la primera pregunta. Tests de frontend: "sends no window text when the setting is off, and only offers it for phrases" y "does not send an excluded window's text, nor any window text to a model chosen after the first question".
 - **RE4.** A mano, con un modelo real: la misma frase con y sin el párrafo anterior da una interpretación distinta y una cita comprobable. Sin probar.
 
+### 15 · Glosario de la sesión
+- **GL1.** «Añadir al glosario» propone el término y una definición de una línea, editables; la lista se edita en su panel. Test de frontend: "adds a term with an editable one-line definition, edits it in the list and exports the chosen ones".
+- **GL2.** Exporta solo los marcados a una nota; exportar otra vez actualiza esa misma nota, y un doble clic no crea dos. Tests de frontend: el anterior y "exports once when the button is clicked twice before the note exists".
+- **GL3.** La lista sobrevive a reinicios hasta «Empezar otra sesión», que pide confirmación. Test de frontend: "keeps the list across restarts until a new session starts".
+- **GL4.** Las filas caben en el ancho del recuadro (440 px) sin desbordarse. A mano, con el arnés del navegador.
+
 ## Prueba de humo del ejecutable final
 
 Con `src-tauri/target/release/xplainer.exe` y sin otra copia abierta (ni Xplanator ni Explicador, que comparten Alt+X):

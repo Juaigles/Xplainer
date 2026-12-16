@@ -596,6 +596,7 @@ describe("explaining", () => {
       "Más técnico",
       "Otro significado",
       "Comparar con otra selección",
+      "Añadir al glosario",
       "Guardar nota",
     ]);
     await buttonNamed(app, "Más simple").trigger("click");
@@ -605,7 +606,7 @@ describe("explaining", () => {
 
     await explain("watch(() => route.params.id, async (id) => {\n  user.value = await fetchUser(id)\n})");
     await settle();
-    expect(labels()).toEqual(["Más simple", "Más técnico", "Comparar con otra selección", "Guardar nota"]);
+    expect(labels()).toEqual(["Más simple", "Más técnico", "Comparar con otra selección", "Añadir al glosario", "Guardar nota"]);
   });
 
   it("says the local model is loading, and only then", async () => {
@@ -1104,5 +1105,79 @@ describe("comparing two selections", () => {
     const content = calls("save_note")[0].args.content as string;
     expect(content).toContain(`**Texto 1**\n\n> ${first}`);
     expect(content).toContain("**Texto 2**\n\n> autorización");
+  });
+});
+
+describe("glossary", () => {
+  it("adds a term with an editable one-line definition, edits it in the list and exports the chosen ones", async () => {
+    backend.answer = async (prompt) => {
+      const selected = /<seleccion>\n([\s\S]*?)\n<\/seleccion>/.exec(prompt)?.[1];
+      return `1. ${selected} es un protocolo de red. Sirve para algo.\n2. Una analogía.\n>> ¿Uno?`;
+    };
+    const app = await open();
+    for (const term of ["TCP", "RTT", "MTU"]) {
+      await explain(term);
+      await settle();
+      await buttonNamed(app, "Añadir al glosario").trigger("click");
+      const [name, definition] = app.findAll(".glossary-draft input");
+      expect((name.element as HTMLInputElement).value).toBe(term);
+      expect((definition.element as HTMLInputElement).value).toBe(`${term} es un protocolo de red.`);
+      if (term === "RTT") await definition.setValue("Tiempo de ida y vuelta.");
+      await app.find(".glossary-draft").trigger("submit");
+      expect(buttonNamed(app, "En el glosario ✓")).toBeDefined();
+    }
+    await app.find('header button[title^="Glosario"]').trigger("click");
+    expect(app.findAll(".glossary li")).toHaveLength(3);
+    await app.findAll(".glossary li")[0].find(".forget").trigger("click");
+    await app.find('.glossary li input[type="checkbox"]').setValue(false); // RTT, now first, is left out.
+
+    // Exporting needs the notes folder.
+    await buttonNamed(app, "Exportar a una nota").trigger("click");
+    expect(app.find(".panel").text()).toContain("Carpeta de notas");
+    await app.find('.panel input[placeholder*="MiVault"]').setValue("C:\\Notas");
+    await app.find('header button[title^="Glosario"]').trigger("click");
+    await buttonNamed(app, "Exportar a una nota").trigger("click");
+    await flushPromises();
+    const saved = calls("save_note")[0].args;
+    expect(saved.title).toMatch(/^Glosario \d{4}-\d{2}-\d{2}$/);
+    expect(saved.content).toContain("- **MTU**: MTU es un protocolo de red.");
+    expect(saved.content).not.toContain("RTT");
+    expect(saved.content).not.toContain("TCP");
+
+    await buttonNamed(app, "Actualizar la nota").trigger("click");
+    await flushPromises();
+    expect(calls("save_note")[1].args.existing).toBe(`C:\\Notas\\${saved.title}.md`);
+  });
+
+  it("keeps the list across restarts until a new session starts", async () => {
+    let app = await open();
+    await explain("TCP");
+    await settle();
+    await buttonNamed(app, "Añadir al glosario").trigger("click");
+    await app.find(".glossary-draft").trigger("submit");
+    wrapper!.unmount();
+
+    app = await open();
+    await app.find('header button[title^="Glosario"]').trigger("click");
+    expect(app.findAll(".glossary li")).toHaveLength(1);
+    await buttonNamed(app, "Empezar otra sesión").trigger("click");
+    expect(app.findAll(".glossary li")).toHaveLength(1);
+    await buttonNamed(app, "¿Seguro? Pulsa otra vez").trigger("click");
+    expect(app.findAll(".glossary li")).toHaveLength(0);
+  });
+
+  it("exports once when the button is clicked twice before the note exists", async () => {
+    localStorage.setItem("xplainer.notesFolder", "C:\\Notas");
+    const app = await open();
+    await explain("TCP");
+    await settle();
+    await buttonNamed(app, "Añadir al glosario").trigger("click");
+    await app.find(".glossary-draft").trigger("submit");
+    await app.find('header button[title^="Glosario"]').trigger("click");
+    const button = buttonNamed(app, "Exportar a una nota");
+    await button.trigger("click");
+    await button.trigger("click");
+    await flushPromises();
+    expect(calls("save_note")).toHaveLength(1);
   });
 });

@@ -90,6 +90,15 @@ interface Excerpt {
   screen: ScreenContext | null;
 }
 
+/** A term kept for the reading session, with a one-line definition the reader can edit. */
+interface GlossaryEntry {
+  id: number;
+  term: string;
+  definition: string;
+  /** Goes into the exported note. */
+  chosen: boolean;
+}
+
 /** One conversation in the history file, rewritten after each answer. */
 interface HistoryEntry {
   id: number; // When the conversation started.
@@ -122,6 +131,8 @@ const NOTES_FOLDER_KEY = "xplainer.notesFolder";
 const HISTORY_ENABLED_KEY = "xplainer.historyEnabled";
 const HISTORY_EXCLUDED_KEY = "xplainer.historyExcluded";
 const SCREEN_CONTEXT_KEY = "xplainer.screenContext";
+const GLOSSARY_KEY = "xplainer.glossary";
+const GLOSSARY_NOTE_KEY = "xplainer.glossaryNote";
 const HISTORY_LIMIT = 500;
 // Windows whose text must not reach the history file: password managers, banks, private browsing.
 const DEFAULT_EXCLUDED = [
@@ -162,7 +173,7 @@ const inputEl = ref<HTMLInputElement>();
 const trail = ref<Level[]>([]);
 /** Text selected inside an answer, offered as a deeper explanation next to the selection. */
 const picked = ref<{ text: string; top: number; left: number } | null>(null);
-const view = ref<"chat" | "history" | "settings">("chat");
+const view = ref<"chat" | "history" | "settings" | "glossary">("chat");
 const notesFolder = ref(stored(NOTES_FOLDER_KEY, ""));
 const note = ref<SavedNote | null>(null);
 const historyEnabled = ref(stored(HISTORY_ENABLED_KEY, "true") === "true");
@@ -179,6 +190,12 @@ const comparedSources = ref<string[]>([]);
 /** The paragraph the reader added for «¿A qué se refiere?», when the passage fell short. */
 const addedParagraph = ref("");
 const paragraphDraft = ref<string | null>(null);
+const glossary = ref<GlossaryEntry[]>(storedList<GlossaryEntry>(GLOSSARY_KEY));
+/** The note the glossary was exported to: exporting again updates it. */
+const glossaryNote = ref(stored(GLOSSARY_NOTE_KEY, ""));
+const glossaryDraft = ref<{ term: string; definition: string } | null>(null);
+const confirmNewSession = ref(false);
+const exporting = ref(false);
 
 /** The shortcuts this computer has: on Wayland none for explaining (the user binds one in the
  * desktop), and the snip only on Windows. Windows' until Rust says otherwise. */
@@ -262,6 +279,15 @@ function stored(key: string, fallback: string): string {
   }
 }
 
+function storedList<T>(key: string): T[] {
+  try {
+    const saved: unknown = JSON.parse(stored(key, "[]"));
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return [];
+  }
+}
+
 function store(key: string, value: string) {
   try {
     localStorage.setItem(key, value);
@@ -274,6 +300,8 @@ watch(selectedId, (id) => store(STORAGE_KEY, id));
 watch(notesFolder, (folder) => store(NOTES_FOLDER_KEY, folder));
 watch(historyEnabled, (enabled) => store(HISTORY_ENABLED_KEY, String(enabled)));
 watch(historyExcluded, (words) => store(HISTORY_EXCLUDED_KEY, words));
+watch(glossary, (list) => store(GLOSSARY_KEY, JSON.stringify(list)), { deep: true });
+watch(glossaryNote, (path) => store(GLOSSARY_NOTE_KEY, path));
 watch(screenContextEnabled, (enabled) => {
   store(SCREEN_CONTEXT_KEY, String(enabled));
   void invoke("set_screen_context", { enabled });
@@ -730,6 +758,83 @@ function compare() {
   });
 }
 
+/** The first sentence of the explanation, without its number: a draft definition. */
+function oneLineDefinition(): string {
+  const answer = chat.value.find((entry) => entry.role === "assistant");
+  const line = answerText(answer?.text ?? "").split("\n").map((text) => text.trim()).find(Boolean) ?? "";
+  const clean = line.replace(/^\d+[.)]\s*/, "");
+  const sentence = /^.*?[.!?](?=\s|$)/.exec(clean)?.[0] ?? clean;
+  return sentence.slice(0, 240);
+}
+
+/** The term as the glossary keeps it: its first line, at most 80 characters. */
+const glossaryTerm = computed(() => term.value.split("\n")[0].trim().slice(0, 80));
+
+const inGlossary = computed(() =>
+  glossary.value.some((entry) => entry.term.toLocaleLowerCase() === glossaryTerm.value.toLocaleLowerCase()),
+);
+
+function draftGlossaryEntry() {
+  glossaryDraft.value = { term: glossaryTerm.value, definition: oneLineDefinition() };
+}
+
+function addToGlossary() {
+  const draft = glossaryDraft.value;
+  if (!draft?.term.trim()) return;
+  glossary.value.push({ id: Date.now(), term: draft.term.trim(), definition: draft.definition.trim(), chosen: true });
+  glossaryDraft.value = null;
+}
+
+function removeFromGlossary(id: number) {
+  glossary.value = glossary.value.filter((entry) => entry.id !== id);
+}
+
+let newSessionTimer: number | undefined;
+
+/** Asks for a second click before emptying the glossary for a new reading session. */
+function newGlossarySession() {
+  window.clearTimeout(newSessionTimer);
+  if (!confirmNewSession.value) {
+    confirmNewSession.value = true;
+    newSessionTimer = window.setTimeout(() => (confirmNewSession.value = false), 3000);
+    return;
+  }
+  confirmNewSession.value = false;
+  glossary.value = [];
+  glossaryNote.value = "";
+}
+
+function glossaryMarkdown(chosen: GlossaryEntry[]): string {
+  const properties = [`fecha: ${new Date().toLocaleString("sv-SE").slice(0, 16)}`, "tags: [xplainer, glosario]"];
+  const lines = chosen.map((entry) => `- **${entry.term}**: ${entry.definition}`);
+  return `---\n${properties.join("\n")}\n---\n\n${lines.join("\n")}\n`;
+}
+
+/** Saves the chosen terms as one note in the notes folder; again, it updates that note. */
+async function exportGlossary() {
+  if (!notesFolder.value) {
+    view.value = "settings";
+    return;
+  }
+  const chosen = glossary.value.filter((entry) => entry.chosen);
+  // A second click before the first note exists would write another one.
+  if (!chosen.length || exporting.value) return;
+  exporting.value = true;
+  error.value = "";
+  try {
+    glossaryNote.value = await invoke<string>("save_note", {
+      folder: notesFolder.value,
+      title: `Glosario ${new Date().toLocaleDateString("sv-SE")}`,
+      content: glossaryMarkdown(chosen),
+      existing: glossaryNote.value || null,
+    });
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    exporting.value = false;
+  }
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).host;
@@ -871,6 +976,7 @@ function interrupt() {
   input.value = "";
   picked.value = null;
   view.value = "chat";
+  glossaryDraft.value = null;
   paragraphDraft.value = null;
 }
 
@@ -1092,7 +1198,7 @@ const noteLabel = computed(() => {
   return note.value.entries === chat.value.length ? "Nota guardada ✓" : "Actualizar nota";
 });
 
-function toggleView(panel: "history" | "settings") {
+function toggleView(panel: "history" | "settings" | "glossary") {
   view.value = view.value === panel ? "chat" : panel;
 }
 
@@ -1208,6 +1314,14 @@ onUnmounted(() => {
       <button class="icon" :class="{ active: view === 'history' }" title="Historial" @click="toggleView('history')">
         🕘
       </button>
+      <button
+        class="icon"
+        :class="{ active: view === 'glossary' }"
+        :title="`Glosario de la sesión (${glossary.length})`"
+        @click="toggleView('glossary')"
+      >
+        📖
+      </button>
       <button class="icon" :class="{ active: view === 'settings' }" title="Ajustes" @click="toggleView('settings')">
         ⚙
       </button>
@@ -1229,6 +1343,32 @@ onUnmounted(() => {
       <p v-if="!foundEntries.length" class="notice">
         {{ entries.length ? "Nada coincide con la búsqueda." : "Aún no hay nada en el historial." }}
       </p>
+    </section>
+
+    <section v-if="view === 'glossary'" class="panel">
+      <p class="notice">
+        Los términos que guardes con «Añadir al glosario» mientras lees. Edítalos aquí y exporta los marcados como una
+        sola nota en tu carpeta de notas.
+      </p>
+      <ul class="glossary">
+        <li v-for="entry in glossary" :key="entry.id">
+          <input v-model="entry.chosen" type="checkbox" title="Incluir en la nota" />
+          <input v-model="entry.term" class="glossary-term" aria-label="Término" />
+          <input v-model="entry.definition" class="glossary-definition" aria-label="Definición" />
+          <button class="forget" title="Quitar del glosario" @click="removeFromGlossary(entry.id)">×</button>
+        </li>
+      </ul>
+      <p v-if="!glossary.length" class="notice">Aún no hay términos en el glosario.</p>
+      <div v-else class="glossary-actions">
+        <button class="outline" :disabled="exporting || !glossary.some((entry) => entry.chosen)" @click="exportGlossary">
+          {{ glossaryNote ? "Actualizar la nota" : "Exportar a una nota" }}
+        </button>
+        <button class="danger" @click="newGlossarySession">
+          {{ confirmNewSession ? "¿Seguro? Pulsa otra vez" : "Empezar otra sesión" }}
+        </button>
+      </div>
+      <p v-if="glossaryNote" class="notice">Exportado a {{ glossaryNote }}</p>
+      <p v-if="error" class="error">{{ error }}</p>
     </section>
 
     <section v-if="view === 'settings'" class="panel">
@@ -1391,10 +1531,22 @@ onUnmounted(() => {
         <button v-if="!comparedSources.length && !trail.length && !comparing" @click="startComparison">
           Comparar con otra selección
         </button>
+        <button v-if="!comparedSources.length" :disabled="inGlossary" @click="draftGlossaryEntry">
+          {{ inGlossary ? "En el glosario ✓" : "Añadir al glosario" }}
+        </button>
         <button class="save" :title="note?.path ?? 'Guardar la conversación como nota .md'" @click="saveNote">
           {{ noteLabel }}
         </button>
       </div>
+
+      <form v-if="glossaryDraft" class="glossary-draft" @submit.prevent="addToGlossary">
+        <input v-model="glossaryDraft.term" aria-label="Término" />
+        <input v-model="glossaryDraft.definition" aria-label="Definición en una línea" />
+        <span>
+          <button :disabled="!glossaryDraft.term.trim()">Guardar</button>
+          <button type="button" class="outline" @click="glossaryDraft = null">Cancelar</button>
+        </span>
+      </form>
 
       <div v-if="comparing" class="compare">
         <p class="excerpt">
@@ -1755,6 +1907,7 @@ header {
 }
 
 .paragraph,
+.glossary-draft,
 .compare {
   display: flex;
   flex-direction: column;
@@ -1770,7 +1923,8 @@ header {
   border: none;
 }
 
-.paragraph textarea {
+.paragraph textarea,
+.glossary-draft input {
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1779,12 +1933,14 @@ header {
   font: inherit;
 }
 
-.compare span {
+.compare span,
+.glossary-draft span {
   display: flex;
   gap: 6px;
 }
 
 .compare button,
+.glossary-draft button,
 .paragraph button {
   align-self: flex-start;
   padding: 4px 12px;
@@ -1796,7 +1952,8 @@ header {
   cursor: pointer;
 }
 
-.compare button.outline {
+.compare button.outline,
+.glossary-draft button.outline {
   border: 1px solid var(--accent);
   background: none;
   color: var(--accent);
@@ -1809,6 +1966,41 @@ header {
   max-height: 6em;
   overflow: auto;
   white-space: pre-wrap;
+}
+
+.glossary {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.glossary li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel .glossary input:not([type="checkbox"]) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.panel .glossary .glossary-term {
+  flex: 0 0 28%;
+  font-weight: 600;
+}
+
+.panel button.outline:disabled,
+.rephrasings button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.glossary-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .setup {
