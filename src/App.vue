@@ -1269,6 +1269,33 @@ function toggleView(panel: "history" | "settings" | "glossary") {
   view.value = view.value === panel ? "chat" : panel;
 }
 
+/** "Iniciar con la sesión", also in the settings: GNOME has no tray without its extension. */
+interface Autostart {
+  label: string;
+  enabled: boolean;
+  available: boolean;
+}
+const autostart = ref<Autostart | null>(null);
+const autostartError = ref("");
+
+// Read each time the settings open: the tray may have changed it meanwhile.
+watch(view, async (panel) => {
+  if (panel !== "settings") return;
+  autostart.value = await invoke<Autostart | null>("autostart").catch(() => null);
+});
+
+async function toggleAutostart(event: Event) {
+  if (!autostart.value) return;
+  const wanted = (event.target as HTMLInputElement).checked;
+  try {
+    autostart.value.enabled = await invoke<boolean>("set_autostart", { enabled: wanted });
+    autostartError.value = "";
+  } catch (error) {
+    autostartError.value = String(error);
+    (event.target as HTMLInputElement).checked = autostart.value.enabled;
+  }
+}
+
 function onBodyMouseup() {
   const selection = window.getSelection();
   const text = selection?.toString().trim() ?? "";
@@ -1333,6 +1360,7 @@ let unlistenExplain: UnlistenFn | undefined;
 let unlistenDeeper: UnlistenFn | undefined;
 let unlistenSnipFailed: UnlistenFn | undefined;
 let unlistenShortcuts: UnlistenFn | undefined;
+let unlistenAutostart: UnlistenFn | undefined;
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
@@ -1348,6 +1376,10 @@ onMounted(async () => {
   void invoke("listening").catch(() => {});
   // On Wayland the desktop confirms the keys later, after asking the user once.
   unlistenShortcuts = await listen<Shortcuts>("shortcuts-changed", (event) => (shortcuts.value = event.payload));
+  // Changed from the tray while the settings show it.
+  unlistenAutostart = await listen<boolean>("autostart-changed", (event) => {
+    if (autostart.value) autostart.value.enabled = event.payload;
+  });
   void invoke<Shortcuts | null>("shortcuts")
     .then((found) => {
       if (found) shortcuts.value = found;
@@ -1373,6 +1405,7 @@ onUnmounted(() => {
   unlistenDeeper?.();
   unlistenSnipFailed?.();
   unlistenShortcuts?.();
+  unlistenAutostart?.();
 });
 </script>
 
@@ -1474,6 +1507,19 @@ onUnmounted(() => {
       <button class="danger" @click="clearHistory">
         {{ confirmClear ? "¿Seguro? Pulsa otra vez para borrarlo todo" : "Borrar todo el historial" }}
       </button>
+
+      <template v-if="autostart">
+        <label class="check">
+          <input type="checkbox" :checked="autostart.enabled" :disabled="!autostart.available" @change="toggleAutostart" />
+          {{ autostart.label }}
+        </label>
+        <p class="notice">
+          {{ autostart.available ? "Xplainer se abre solo, sin ventana, al entrar en tu sesión." : "Solo en la app instalada." }}
+        </p>
+        <p v-if="autostartError" class="error">{{ autostartError }}</p>
+      </template>
+      <button class="outline" @click="invoke('quit')">Salir de Xplainer</button>
+      <p class="notice">Cerrar el recuadro solo lo oculta. Esto cierra la app, y los atajos dejan de funcionar.</p>
     </section>
 
     <nav v-if="trail.length" v-show="view === 'chat'" class="trail">

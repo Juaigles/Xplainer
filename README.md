@@ -55,7 +55,7 @@ Windows is the most complete. Linux works but depends on the desktop, and macOS 
 | Explain the selection with <kbd>Alt</kbd>+<kbd>X</kbd> | Yes | Yes | Yes | You bind `xplainer --explain` yourself | Yes | No |
 | Snip and read its text (OCR) | Yes, Windows OCR | Yes, with Tesseract | Yes, with Tesseract | Yes, binding `xplainer --snip` | Yes, with Tesseract | No |
 | Window context and exact selection | Yes | Apps that publish their accessibility tree | Same as Fedora | Same as Fedora | Same as Fedora | No |
-| Tray icon (start with the session, quit) | Yes | Only with the AppIndicator extension | Yes | Yes | Yes | No |
+| Tray icon | Yes | Only with the AppIndicator extension; its options are also in ⚙ | Yes | Yes | Yes | No |
 | Installer | `.exe` | `.rpm` or AppImage | `.deb` or AppImage | `.deb` or AppImage | Your distribution's package or AppImage | None |
 | Tested | On the owner's computer | By hand on Fedora 45, GNOME 51, Wayland | Not yet | Only in WSLg | Not yet | No |
 
@@ -81,7 +81,7 @@ Everything works on Linux: explain the selection, follow-up questions, the three
 
 1. Download the `.deb` (Debian, Ubuntu and derivatives), the `.rpm` (Fedora and derivatives) or the `.AppImage` (most other distributions) from the [latest release](https://github.com/Juaigles/Xplainer/releases/latest). They need glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer.
 2. Install the `.deb` with `sudo apt install ./Xplainer_0.4.0_amd64.deb`, the `.rpm` with `sudo dnf install ./Xplainer-0.4.0-1.x86_64.rpm`, or make the AppImage executable (`chmod +x`) and run it.
-3. Xplainer starts in the system tray. GNOME needs the *AppIndicator* extension to show tray icons.
+3. Xplainer starts in the system tray. GNOME needs the *AppIndicator* extension to show tray icons; without it, open Xplainer from the app menu and use ⚙.
 
 How you trigger it depends on your desktop session:
 
@@ -89,7 +89,7 @@ How you trigger it depends on your desktop session:
 - **Wayland** (the default on recent Ubuntu and Fedora): the first time Xplainer starts, your desktop asks you to accept its two shortcuts, <kbd>Alt</kbd>+<kbd>X</kbd> and <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>. You can change the keys in that dialog. This needs GNOME 48 or later, or KDE Plasma.
   - On an older desktop, open its keyboard settings, add a custom shortcut and make it run `xplainer --explain` (with the AppImage, the AppImage's path followed by `--explain`). If Xplainer is not running, the shortcut starts it and explains the selection. Bind another one to `xplainer --snip` to snip the screen.
 
-To start it with your session, tick **Iniciar con la sesión** in the tray menu.
+To start it with your session, tick **Iniciar con la sesión** in the tray menu or in ⚙.
 
 ### Updating
 
@@ -117,7 +117,7 @@ Local models need no internet and no account, but without a dedicated GPU, big m
 | <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Snip part of the screen and explain the text in it (Windows only). |
 | <kbd>Esc</kbd> | Hide the popup. |
 
-Launching Xplainer again from the Start menu just opens the popup of the copy already running. To quit, right-click the tray icon and choose **Salir**.
+Launching Xplainer again from the Start menu just opens the popup of the copy already running. To quit, right-click the tray icon and choose **Salir**, or press **Salir de Xplainer** in ⚙.
 
 ## Privacy and security
 

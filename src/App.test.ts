@@ -36,6 +36,8 @@ interface Backend {
   history: string | Error;
   /** What `shortcuts` answers; unset, the popup keeps Windows' shortcuts. */
   shortcuts?: { explain: string | null; snip: string | null };
+  /** What `autostart` answers: "Iniciar con la sesión" in the settings. */
+  autostart?: { label: string; enabled: boolean; available: boolean };
   /** What Rust explains as soon as the popup listens: the app was opened by `xplainer --explain`. */
   explainOnStart?: string;
   answer: (prompt: string) => Promise<string>;
@@ -118,6 +120,11 @@ beforeEach(() => {
           return null;
         case "shortcuts":
           return backend.shortcuts ?? null;
+        case "autostart":
+          return backend.autostart ?? null;
+        case "set_autostart":
+          if (backend.autostart) backend.autostart.enabled = args.enabled as boolean;
+          return args.enabled;
         case "listening":
           if (backend.explainOnStart) await emit("explain", { text: backend.explainOnStart, window_title: "", context: null });
           return null;
@@ -1357,5 +1364,45 @@ describe("explaining a chart", () => {
     const first = await open();
     await snip("Cuota de mercado");
     expect(buttonNamed(first, "Explicar este gráfico")).toBeUndefined();
+  });
+});
+
+describe("without a tray", () => {
+  // GNOME has no tray without its extension: the tray menu's two options are in the settings too.
+  it("starts with the session and quits from the settings", async () => {
+    backend.autostart = { label: "Iniciar con la sesión", enabled: false, available: true };
+    const app = await open();
+    await app.find("button[title='Ajustes']").trigger("click");
+    await flushPromises();
+    const box = app.findAll("label.check").find((label) => label.text().includes("Iniciar con la sesión"));
+    expect(box).toBeDefined();
+    await box!.find("input").setValue(true);
+    await flushPromises();
+    expect(lastCall("set_autostart").args.enabled).toBe(true);
+    expect((box!.find("input").element as HTMLInputElement).checked).toBe(true);
+
+    await app.findAll("button").find((button) => button.text() === "Salir de Xplainer")!.trigger("click");
+    expect(calls("quit")).toHaveLength(1);
+  });
+
+  it("follows the tray when it changes there with the settings open", async () => {
+    backend.autostart = { label: "Iniciar con la sesión", enabled: false, available: true };
+    const app = await open();
+    await app.find("button[title='Ajustes']").trigger("click");
+    await flushPromises();
+    await emit("autostart-changed", true);
+    await flushPromises();
+    const box = app.findAll("label.check").find((label) => label.text().includes("Iniciar con la sesión"))!;
+    expect((box.find("input").element as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("offers starting with the session only in the installed app", async () => {
+    backend.autostart = { label: "Iniciar con la sesión", enabled: false, available: false };
+    const app = await open();
+    await app.find("button[title='Ajustes']").trigger("click");
+    await flushPromises();
+    const box = app.findAll("label.check").find((label) => label.text().includes("Iniciar con la sesión"))!;
+    expect((box.find("input").element as HTMLInputElement).disabled).toBe(true);
+    expect(app.find(".panel").text()).toContain("Solo en la app instalada");
   });
 });

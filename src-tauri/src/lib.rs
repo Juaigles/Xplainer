@@ -1446,6 +1446,42 @@ fn show_error(message: &str) {
 }
 
 /// Toggles "Iniciar con Windows" and shows in the tray menu what Windows really has.
+/// "Iniciar con la sesión" (or "con Windows") in the settings too: GNOME has no tray without its
+/// AppIndicator extension, and then the settings are the only way to reach it.
+#[derive(Serialize)]
+struct Autostart {
+    label: &'static str,
+    enabled: bool,
+    /// Not from a dev build: it would register the dev executable under the same name.
+    available: bool,
+}
+
+#[tauri::command]
+fn autostart(app: AppHandle) -> Autostart {
+    Autostart { label: STARTUP_LABEL, enabled: app.autolaunch().is_enabled().unwrap_or(false), available: !cfg!(debug_assertions) }
+}
+
+/// Turns it on or off and answers how it is now; the tray's tick follows.
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    if cfg!(debug_assertions) {
+        return Err("Solo en la app instalada.".into());
+    }
+    let autolaunch = app.autolaunch();
+    let result = if enabled { autolaunch.enable() } else { autolaunch.disable() };
+    let now = autolaunch.is_enabled().unwrap_or(false);
+    if let Some(item) = app.try_state::<CheckMenuItem<tauri::Wry>>() {
+        let _ = item.set_checked(now);
+    }
+    result.map(|()| now).map_err(|error| format!("No se pudo cambiar «{STARTUP_LABEL}»: {error}"))
+}
+
+/// "Salir de Xplainer", from the settings: closing the popup only hides it.
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
 fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
     let autolaunch = app.autolaunch();
     let result = if autolaunch.is_enabled().unwrap_or(false) {
@@ -1453,7 +1489,10 @@ fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
     } else {
         autolaunch.enable()
     };
-    let _ = item.set_checked(autolaunch.is_enabled().unwrap_or(false));
+    let now = autolaunch.is_enabled().unwrap_or(false);
+    let _ = item.set_checked(now);
+    // The settings may be open, showing the other value.
+    let _ = app.emit("autostart-changed", now);
     if let Err(error) = result {
         show_error(&format!("No se pudo cambiar «{STARTUP_LABEL}».\n\n{error}"));
     }
@@ -1673,10 +1712,13 @@ pub fn run() {
             set_screen_context,
             shortcuts,
             listening,
+            autostart,
+            set_autostart,
+            quit,
             cancel_answer
         ])
         .on_window_event(|window, event| {
-            // Alt+F4 hides the popup instead of quitting; quit from the tray icon.
+            // Alt+F4 hides the popup instead of quitting; quit from the tray icon or the settings.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
@@ -1709,6 +1751,8 @@ pub fn run() {
             let autostart = CheckMenuItem::with_id(
                 app, "autostart", label, installed, starts_with_windows, None::<&str>,
             )?;
+            // The settings change it too, and then the tick follows.
+            app.manage(autostart.clone());
             let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&autostart, &quit])?;
             #[cfg(target_os = "linux")]

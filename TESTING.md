@@ -160,6 +160,11 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **AW3.** Sin el lanzador `com.kiook.xplainer.desktop` el escritorio no registra la app; Xplainer escribe uno que no aparece en el menú y cuyo `Exec` va entre comillas. Test: "linux_launcher_gives_the_identity_and_stays_out_of_the_menu".
 - **AW4.** Si el portal falla, la app sigue funcionando con `xplainer --explain`. Sin probar en un escritorio sin el portal.
 
+### 19 · Sin bandeja
+- **SB1.** ⚙ tiene «Iniciar con la sesión» (o «con Windows») y «Salir de Xplainer», que cierra la app. Test de frontend: "starts with the session and quits from the settings".
+- **SB2.** En una compilación de desarrollo la casilla está desactivada y lo dice. Test de frontend: "offers starting with the session only in the installed app".
+- **SB3.** Marcarla en ⚙ crea el fichero de autoarranque y la casilla de la bandeja la sigue. A mano en la app instalada.
+
 ## Prueba de humo del ejecutable final
 
 Con `src-tauri/target/release/xplainer.exe` y sin otra copia abierta (ni Xplanator ni Explicador, que comparten Alt+X):

@@ -66,7 +66,7 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
 ### App de escritorio
 - **Atajo Alt+X.** Win+B y Win+X los reserva Windows (error 1409 al registrarlos). Ctrl+Shift+X choca con VS Code, Slack y Teams. Win+Shift+X era incómodo. Contrapartida: Word y Outlook pierden su Alt+X (convertir código Unicode).
 - **Instancia única** (plugin registrado el primero). Relanzar con el recuadro visible solo le da el foco; con el recuadro oculto lo abre limpio.
-- **"Iniciar con Windows":** casilla de la bandeja, desactivada por defecto. En las compilaciones de desarrollo está desactivada, porque registraría el ejecutable de desarrollo con el mismo nombre que el instalado.
+- **"Iniciar con Windows":** casilla de la bandeja y de ⚙ (con «Salir de Xplainer»), desactivada por defecto. Están también en ⚙ porque GNOME no tiene bandeja sin la extensión AppIndicator, y detectar si hay bandeja no es fiable (la extensión se activa y desactiva en caliente): mejor duplicadas siempre que un comportamiento por sistema. La casilla de la bandeja se guarda como estado de Tauri (`app.manage`) para seguir los cambios hechos en ⚙. En las compilaciones de desarrollo está desactivada, porque registraría el ejecutable de desarrollo con el mismo nombre que el instalado.
 - Los errores de arranque se muestran con `MessageBoxW`: la versión final no tiene consola.
 - Las respuestas se pintan como texto plano (Vue escapa el HTML). No renderizar Markdown sin sanitizarlo.
 
