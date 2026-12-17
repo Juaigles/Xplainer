@@ -1,6 +1,6 @@
 # Xplainer: notas para agentes
 
-App de bandeja para Windows y Linux (Tauri v2 + Rust + Vue 3 + TypeScript): seleccionas un texto, pulsas **Alt+X** y un recuadro lo explica en español, con repreguntas. **Win+Shift+Z** hace lo mismo con un recorte de pantalla y OCR (solo Windows). Antes se llamaba Xplanator y, antes aún, Explicador; el identificador cambió a `com.kiook.xplainer`, así que es otra app para Windows (sin el historial ni los ajustes de las anteriores). El `README.md` cuenta cómo usarla e instalarla. Este fichero recoge lo que no se deduce del código: decisiones, porqués, datos comprobados y trampas.
+App de bandeja para Windows y Linux (Tauri v2 + Rust + Vue 3 + TypeScript): seleccionas un texto, pulsas **Alt+X** y un recuadro lo explica en español, con repreguntas. **Win+Shift+Z** (Super+Shift+Z en Linux) hace lo mismo con un recorte de pantalla y OCR. Antes se llamaba Xplanator y, antes aún, Explicador; el identificador cambió a `com.kiook.xplainer`, así que es otra app para Windows (sin el historial ni los ajustes de las anteriores). El `README.md` cuenta cómo usarla e instalarla. Este fichero recoge lo que no se deduce del código: decisiones, porqués, datos comprobados y trampas.
 
 Código, identificadores y commits en inglés; commits de una línea `tipo(xplainer): frase`. Commit, push y PR solo con permiso del dueño, de uno en uno. Se trabaja en `main`.
 
@@ -124,6 +124,12 @@ Código, identificadores y commits en inglés; commits de una línea `tipo(xplai
   - AT-SPI responde una de tres cosas (`Selected`): un texto, "nada seleccionado" o "no lo sé" (la app no tiene objeto de texto o no está en el bus).
   - Con un texto, gana la primaria si lo contiene, comparando palabras y no saltos de línea. Con "nada seleccionado" no se envía nada. Solo con "no lo sé" se usa la primaria sola (`current_selection`).
   - En GNOME con Wayland una app en segundo plano no puede leer la primaria de Wayland (Mutter no tiene `ext-data-control`); KDE y Sway sí, con la función `wayland-data-control` de `arboard`. Sin ese protocolo, `arboard` lee la de XWayland. Sin comprobar si Mutter la mantiene al día.
+- **Recorte con OCR en Linux:** Super+Shift+Z en X11, `xplainer --snip` en Wayland (como `--explain`, también con la app cerrada: `SNIP_ON_START`).
+  - La captura la hace el portal `Screenshot` en modo interactivo: el diálogo del propio escritorio, donde el usuario elige la zona. Así funciona igual en GNOME, KDE, X11 y Wayland, sin pedir permisos.
+  - Comprobado en Fedora 45 (GNOME): el portal deja la captura en `~/Imágenes/Screenshot.png`. Xplainer la lee y la borra en el acto: el usuario no pidió guardarla.
+  - El texto lo lee el programa `tesseract` (paquete de la distribución, con `spa` y `eng` si están), no una librería enlazada: nada que compilar y ninguna versión de `libtesseract` que exigir. Sin Tesseract el recorte llega igual, sin texto, para explicarlo como gráfico.
+  - El título de la ventana (para la lista de exclusión) se lee por AT-SPI antes de abrir el diálogo.
+  - `ashpd` 0.13 y no 0.14: la 0.14 usa zbus 6 y el proyecto ya tiene zbus 5 (`atspi`); serían dos copias.
 - **Alt+X dentro del recuadro** emite `explain-deeper` sin texto, y la interfaz lee su propia selección (`window.getSelection()`): Rust no puede leerla en Wayland.
 - **AT-SPI sin escuchar eventos.** En cada lectura:
   1. `org.a11y.Bus.GetAddress` en el bus de sesión da el bus de accesibilidad.

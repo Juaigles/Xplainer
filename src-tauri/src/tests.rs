@@ -593,6 +593,16 @@ fn a_status_command_that_hangs_is_given_up() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_status_command_with_a_lot_of_output_is_read_whole() {
+    // More than a pipe holds (64 KiB on Linux): unread, the command would block until the deadline.
+    let mut long = Command::new("head");
+    long.args(["-c", "300000", "/dev/zero"]);
+    let output = status_output(long, Duration::from_secs(5)).expect("it finishes");
+    assert_eq!(output.stdout.len(), 300_000);
+}
+
+#[test]
 fn page_address_keeps_only_scheme_host_and_path_of_web_pages() {
     use screen_context::page_address;
     assert_eq!(
@@ -706,4 +716,41 @@ fn real_linux_window_is_read() {
     println!("selected: {:?}", window.selected);
     println!("context: {:?}", window.context);
     assert!(!window.title.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_snip_path_comes_from_the_portal_uri() {
+    assert_eq!(
+        linux::file_path("file:///home/ana/Im%C3%A1genes/Screenshot%201.png"),
+        Some(PathBuf::from("/home/ana/Imágenes/Screenshot 1.png"))
+    );
+    // A stray "%" is kept as it is.
+    assert_eq!(linux::file_path("file:///tmp/100%.png"), Some(PathBuf::from("/tmp/100%.png")));
+    // Only local files.
+    assert_eq!(linux::file_path("https://example.com/a.png"), None);
+    assert_eq!(linux::file_path("file://host/a.png"), None);
+    // "localhost" is this computer.
+    assert_eq!(linux::file_path("file://localhost/tmp/a.png"), Some(PathBuf::from("/tmp/a.png")));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_ocr_uses_spanish_and_english_when_installed() {
+    let list = |langs: &str| format!("List of available languages in \"/usr/share/tesseract/tessdata/\" (2):\n{langs}");
+    assert_eq!(linux::ocr_languages(&list("eng\nosd\nspa\n")), Some("spa+eng".to_string()));
+    assert_eq!(linux::ocr_languages(&list("eng\n")), Some("eng".to_string()));
+    assert_eq!(linux::ocr_languages(&list("osd\n")), None);
+}
+
+/// Needs Tesseract with Spanish and English (`tesseract tesseract-langpack-spa` on Fedora).
+#[test]
+#[ignore]
+#[cfg(target_os = "linux")]
+fn real_tesseract_reads_text_and_code_from_an_image() {
+    let text = linux::recognize_text(&fixture("ocr-sample.png")).unwrap();
+    println!("{text}");
+    assert!(text.contains("protocolo TCP"), "{text}");
+    assert!(text.contains("TypeError"), "{text}");
+    assert!(text.contains("fetchUser(id)"), "{text}");
 }

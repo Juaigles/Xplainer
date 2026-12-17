@@ -3,6 +3,7 @@
 use gtk::prelude::*;
 use std::{
     fs,
+    io::Write,
     path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
@@ -161,4 +162,95 @@ pub fn show_error(message: &str) {
     dialog.set_title("Xplainer");
     dialog.run();
     dialog.close();
+}
+
+/// A snip taken with the desktop's own screenshot dialog (the Screenshot portal), where the user
+/// picks the area, as PNG with its text; `None` when they cancel it. GNOME saves it in the
+/// Pictures folder, which the user never asked for: it is read, its text recognized, and removed.
+pub fn snip_screen() -> Result<Option<(Vec<u8>, String)>, String> {
+    use ashpd::desktop::{screenshot::Screenshot, ResponseError};
+    let response = tauri::async_runtime::block_on(async {
+        Screenshot::request().interactive(true).send().await?.response()
+    });
+    let uri = match response {
+        Ok(screenshot) => screenshot.uri().as_str().to_string(),
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
+        Err(error) => return Err(format!("El escritorio no hizo la captura: {error}")),
+    };
+    let path = file_path(&uri).ok_or_else(|| format!("La captura no es un fichero local: {uri}"))?;
+    let png = fs::read(&path).map_err(|error| format!("No se pudo leer la captura: {error}"));
+    // Gone at once, not after the OCR: closing the app meanwhile would leave it in Pictures.
+    let _ = fs::remove_file(&path);
+    let png = png?;
+    // Without Tesseract, or if it fails, the snip still goes along, to explain it as an image.
+    let text = recognize_png(&png).unwrap_or_default();
+    Ok(Some((png, text)))
+}
+
+/// The text of a PNG, through a private copy in the session's runtime folder (in memory, only
+/// the user's, emptied at logout): Tesseract reads files.
+fn recognize_png(png: &[u8]) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or(0);
+    let copy = folder.join(format!("xplainer-snip-{}-{nanos}.png", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy).map_err(|error| error.to_string())?;
+    let written = file.write_all(png).map_err(|error| error.to_string());
+    drop(file);
+    let text = written.and_then(|()| recognize_text(&copy));
+    let _ = fs::remove_file(&copy);
+    text
+}
+
+/// The path of a `file://` URI, with its percent-escapes (`%C3%A1` for "á") decoded.
+pub(crate) fn file_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let encoded = uri.strip_prefix("file://localhost").or_else(|| uri.strip_prefix("file://"))?.as_bytes();
+    let mut path = Vec::with_capacity(encoded.len());
+    let mut at = 0;
+    while at < encoded.len() {
+        let escaped = (encoded[at] == b'%')
+            .then(|| encoded.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(byte) => {
+                path.push(byte);
+                at += 3;
+            }
+            None => {
+                path.push(encoded[at]);
+                at += 1;
+            }
+        }
+    }
+    path.starts_with(b"/").then(|| PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
+/// Reads the text of a PNG file with Tesseract (`tesseract` from the distribution's packages). A
+/// Tesseract that hangs is stopped: the next snip must not wait for it.
+pub fn recognize_text(png: &std::path::Path) -> Result<String, String> {
+    const UNREADABLE: &str = "Tesseract no respondió.";
+    let tesseract = find_program("tesseract").ok_or("Tesseract no está instalado.")?;
+    let mut list = Command::new(&tesseract);
+    list.arg("--list-langs");
+    let installed = crate::status_output(list, Duration::from_secs(5)).ok_or(UNREADABLE)?;
+    let mut command = Command::new(&tesseract);
+    command.arg(png).arg("stdout");
+    if let Some(languages) = ocr_languages(&String::from_utf8_lossy(&installed.stdout)) {
+        command.args(["-l", &languages]);
+    }
+    let output = crate::status_output(command, Duration::from_secs(20)).ok_or(UNREADABLE)?;
+    if !output.status.success() {
+        return Err(format!("Tesseract terminó con {}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Spanish and English, the ones of those that are installed (`tesseract --list-langs`): with
+/// neither, Tesseract's default.
+pub(crate) fn ocr_languages(list: &str) -> Option<String> {
+    let installed: Vec<&str> = list.lines().skip(1).map(str::trim).collect();
+    let wanted: Vec<&str> = ["spa", "eng"].into_iter().filter(|language| installed.contains(language)).collect();
+    (!wanted.is_empty()).then(|| wanted.join("+"))
 }

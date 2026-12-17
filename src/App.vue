@@ -1565,7 +1565,8 @@ onUnmounted(() => {
         </template>
         <template v-if="!shortcuts.explain">
           En Wayland, crea en los ajustes de teclado de tu escritorio un atajo que ejecute
-          <code>xplainer --explain</code>.
+          <code>xplainer --explain</code><template v-if="!shortcuts.snip">, y otro con
+          <code>xplainer --snip</code> para recortar la pantalla y leer su texto</template>.
         </template>
       </p>
 

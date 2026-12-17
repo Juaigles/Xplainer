@@ -92,6 +92,23 @@ pub fn start() -> Option<Pending<linux::Window>> {
     spawn_read(move || linux::read(with_context))
 }
 
+/// For a snip: only the title (and selection), never the context, which it would not use. Waits
+/// for a read in progress (Alt+X a moment before) instead of going without the title, which the
+/// history's exclusion list needs.
+#[cfg(target_os = "linux")]
+pub fn read_title() -> Option<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(pending) = spawn_read(|| linux::read(false)) {
+            return pending.finish().map(|window| window.title);
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn spawn_read<T: Send + 'static>(read: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Pending<T>> {
     if READING.swap(true, Ordering::SeqCst) {
         return None;

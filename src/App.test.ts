@@ -682,6 +682,7 @@ describe("explaining", () => {
     const hint = app.find(".body .notice").text();
     expect(hint).toContain("pulsa tu atajo");
     expect(hint).toContain("xplainer --explain");
+    expect(hint).toContain("xplainer --snip");
     expect(hint).not.toContain("Win+Shift+Z");
   });
 

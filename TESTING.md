@@ -147,6 +147,13 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **GR6.** Con modelos reales, un gráfico de dos series que se cruzan: la respuesta dice qué es igual en el cruce, en sus unidades (50 %), y no deduce una causa. Tests ignorados: "real_claude_sees_a_chart" y "real_codex_sees_a_chart" (comprobados en diciembre de 2026). Sin probar con Ollama: no estaba instalado.
 - **GR7.** El recorte de Windows llega con su imagen. Sin probar en Windows; compilado con `cargo check --target x86_64-pc-windows-msvc`.
 
+### 17 · Recorte con OCR en Linux
+- **RL1.** Super+Shift+Z en X11, o `xplainer --snip` en Wayland (también con la app cerrada), abre el diálogo de captura del escritorio; al cancelarlo no pasa nada.
+- **RL2.** La captura llega al recuadro con su texto y su imagen, y el fichero que deja el portal se borra. Comprobado a mano en Fedora 45 con GNOME.
+- **RL3.** La ruta sale de la URI del portal, con sus escapes (`%C3%A1`), y solo si es un fichero local. Test: "linux_snip_path_comes_from_the_portal_uri".
+- **RL4.** Tesseract lee en español e inglés si están instalados, y el texto y el código de la imagen de prueba. Tests: "linux_ocr_uses_spanish_and_english_when_installed" y el ignorado "real_tesseract_reads_text_and_code_from_an_image".
+- **RL5.** En Wayland la ayuda del recuadro nombra `xplainer --snip`. Test de frontend: "on Wayland names no shortcut it lacks and says how to bind one".
+
 ## Prueba de humo del ejecutable final
 
 Con `src-tauri/target/release/xplainer.exe` y sin otra copia abierta (ni Xplanator ni Explicador, que comparten Alt+X):

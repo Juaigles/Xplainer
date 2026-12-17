@@ -58,12 +58,18 @@ use linux::{ollama_app_path, open_login, show_error, total_memory_gb};
 const SHORTCUT_NAME: &str = "Alt+X";
 
 /// For text that cannot be selected (in an image, a video, a locked PDF): snip it and read it.
-/// Windows only: it uses Windows' snipping tool and OCR.
+/// On Windows with its snipping tool and OCR; on Linux with the desktop's screenshot dialog and
+/// Tesseract.
+#[cfg(windows)]
 const SNIP_SHORTCUT_NAME: &str = "Win+Shift+Z";
+#[cfg(target_os = "linux")]
+const SNIP_SHORTCUT_NAME: &str = "Super+Shift+Z";
 
 /// Run as `xplainer --explain`, it explains the selection like the shortcut: on Wayland, where
 /// apps cannot register global shortcuts, the user binds this command to one in their desktop.
 const EXPLAIN_ARG: &str = "--explain";
+/// The same for a snip, `xplainer --snip`.
+const SNIP_ARG: &str = "--snip";
 
 #[cfg(windows)]
 const STARTUP_LABEL: &str = "Iniciar con Windows";
@@ -76,6 +82,9 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// it again after cancelling a snip (Esc) works at once.
 #[cfg(windows)]
 static LATEST_SNIP: AtomicU64 = AtomicU64::new(0);
+/// The desktop shows one screenshot dialog at a time.
+#[cfg(target_os = "linux")]
+static SNIPPING: AtomicBool = AtomicBool::new(false);
 
 /// What the popup receives: the selected text, the title of the window it came from and, for
 /// Alt+X, what surrounds the selection there.
@@ -929,15 +938,32 @@ fn status_output(mut command: Command, timeout: Duration) -> Option<std::process
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Read while it runs: a full pipe (64 KiB on Linux) would block the command until the deadline.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
-    while child.try_wait().ok()?.is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
         if Instant::now() > deadline {
             kill_tree(&mut child);
             return None;
         }
         thread::sleep(Duration::from_millis(100));
-    }
-    child.wait_with_output().ok()
+    };
+    Some(std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+}
+
+/// Everything a child writes to one of its pipes, read on its own thread.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
 }
 
 /// `claude auth status --json`: signed in with a Claude plan ("claude.ai"), not with an
@@ -1340,6 +1366,38 @@ fn png_base64(snip: &arboard::ImageData) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
 }
 
+/// The window's title (for the exclusion list) before the dialog covers it, then the snip and its
+/// text. Like on Windows, the image goes along even when Tesseract reads nothing or is missing.
+#[cfg(target_os = "linux")]
+fn explain_snip(app: &AppHandle) {
+    let window_title = screen_context::read_title().unwrap_or_default();
+    match linux::snip_screen() {
+        Ok(None) => return,
+        Ok(Some((png, text))) => {
+            use base64::Engine;
+            let image = Some(base64::engine::general_purpose::STANDARD.encode(&png));
+            let _ = app.emit("explain", Selection { text, window_title, context: None, image });
+        }
+        Err(message) => {
+            let _ = app.emit("snip-failed", message);
+        }
+    }
+    show_popup_near_cursor(app);
+}
+
+/// Snips off the event loop (the dialog waits for the user), one at a time.
+#[cfg(target_os = "linux")]
+fn snip_in_background(app: &AppHandle) {
+    if SNIPPING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    thread::spawn(move || {
+        explain_snip(&app);
+        SNIPPING.store(false, Ordering::SeqCst);
+    });
+}
+
 /// "Usar el contexto de la ventana", from the settings.
 #[tauri::command]
 fn set_screen_context(enabled: bool) {
@@ -1401,14 +1459,24 @@ fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
     }
 }
 
-/// The key that explains a selection, or `None` on Wayland, which lets no app register a global
-/// shortcut: there the user binds `xplainer --explain` to one in their desktop's settings.
-fn explain_key() -> Option<&'static str> {
+/// A global shortcut's key, or `None` on Wayland, which lets no app register one: there the user
+/// binds `xplainer --explain` or `--snip` to one in their desktop's settings.
+fn key(name: &'static str) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     if linux::is_wayland() {
         return None;
     }
-    Some(SHORTCUT_NAME)
+    Some(name)
+}
+
+/// The key that snips.
+fn snip_key() -> Option<&'static str> {
+    key(SNIP_SHORTCUT_NAME)
+}
+
+/// The key that explains a selection.
+fn explain_key() -> Option<&'static str> {
+    key(SHORTCUT_NAME)
 }
 
 /// The shortcuts this computer has, for the popup's hints.
@@ -1420,18 +1488,37 @@ struct Shortcuts {
 
 #[tauri::command]
 fn shortcuts() -> Shortcuts {
-    Shortcuts { explain: explain_key(), snip: cfg!(windows).then_some(SNIP_SHORTCUT_NAME) }
+    Shortcuts { explain: explain_key(), snip: snip_key() }
+}
+
+fn tray_tooltip() -> String {
+    let how = match explain_key() {
+        Some(key) => format!("pulsa {key}"),
+        None => format!("pulsa el atajo que ejecuta «xplainer {EXPLAIN_ARG}»"),
+    };
+    let snip = match snip_key() {
+        Some(key) => format!(", o recórtalo con {key}"),
+        None => format!(", o recórtalo con «xplainer {SNIP_ARG}»"),
+    };
+    format!("Xplainer: selecciona un texto y {how}{snip}")
 }
 
 /// Set when this copy was started by `xplainer --explain` (the desktop shortcut, with the app
 /// closed): the selection is explained once the popup listens, or the event would be lost.
 static EXPLAIN_ON_START: AtomicBool = AtomicBool::new(false);
+/// The same for `xplainer --snip`.
+#[cfg(target_os = "linux")]
+static SNIP_ON_START: AtomicBool = AtomicBool::new(false);
 
 /// The popup is listening for `explain`.
 #[tauri::command]
 fn listening(app: AppHandle) {
     if EXPLAIN_ON_START.swap(false, Ordering::SeqCst) {
         explain_in_background(&app);
+    }
+    #[cfg(target_os = "linux")]
+    if SNIP_ON_START.swap(false, Ordering::SeqCst) {
+        snip_in_background(&app);
     }
 }
 
@@ -1452,12 +1539,13 @@ pub fn run() {
     // Before any other thread starts: it changes this process's environment. Not when this copy
     // only hands `--explain` to the one running: the shell would make the shortcut wait.
     #[cfg(target_os = "linux")]
-    if !(std::env::args().any(|arg| arg == EXPLAIN_ARG) && linux::already_running()) {
+    if !(std::env::args().any(|arg| arg == EXPLAIN_ARG || arg == SNIP_ARG) && linux::already_running()) {
         linux::use_login_path();
     }
     EXPLAIN_ON_START.store(std::env::args().any(|arg| arg == EXPLAIN_ARG), Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    SNIP_ON_START.store(std::env::args().any(|arg| arg == SNIP_ARG), Ordering::SeqCst);
     let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyX);
-    #[cfg(windows)]
     let snip_shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyZ);
 
     tauri::Builder::default()
@@ -1467,6 +1555,11 @@ pub fn run() {
             // `xplainer --explain`, from a desktop shortcut: explain the selection.
             if args.iter().any(|arg| arg == EXPLAIN_ARG) {
                 explain_in_background(app);
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if args.iter().any(|arg| arg == SNIP_ARG) {
+                snip_in_background(app);
                 return;
             }
             // Already on screen: just bring it forward and keep the conversation.
@@ -1496,6 +1589,10 @@ pub fn run() {
                         let app = app.clone();
                         // Off the event loop: it waits for the user to snip.
                         thread::spawn(move || explain_snip(&app, snip));
+                    }
+                    #[cfg(target_os = "linux")]
+                    if pressed == &snip_shortcut {
+                        snip_in_background(app);
                     }
                 })
                 .build(),
@@ -1540,11 +1637,12 @@ pub fn run() {
                 }
             }
             // Not essential: without it, Alt+X still works.
-            #[cfg(windows)]
-            if let Err(error) = app.global_shortcut().register(snip_shortcut) {
+            if snip_key().is_some() {
+                if let Err(error) = app.global_shortcut().register(snip_shortcut) {
                 show_error(&format!(
                     "No se pudo registrar el atajo {SNIP_SHORTCUT_NAME} para explicar el texto de un recorte. Puede que otra app lo esté usando; {SHORTCUT_NAME} sigue funcionando.\n\n{error}"
                 ));
+                }
             }
 
             // Off by default: starting with Windows is the user's choice, from the tray menu.
@@ -1558,14 +1656,9 @@ pub fn run() {
             )?;
             let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&autostart, &quit])?;
-            let how = match explain_key() {
-                Some(key) => format!("pulsa {key}"),
-                None => format!("pulsa el atajo que ejecuta «xplainer {EXPLAIN_ARG}»"),
-            };
-            let snip = if cfg!(windows) { format!(", o recórtalo con {SNIP_SHORTCUT_NAME}") } else { String::new() };
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip(format!("Xplainer: selecciona un texto y {how}{snip}"))
+                .tooltip(tray_tooltip())
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "autostart" => toggle_autostart(app, &autostart),
