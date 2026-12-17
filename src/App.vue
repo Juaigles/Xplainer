@@ -1703,6 +1703,8 @@ onUnmounted(() => {
   --on-accent: #ffffff;
   --accent-bg: #f1edff;
   --error: #cf222e;
+  /* Native controls (a select's list) follow the light or dark theme too. */
+  color-scheme: light dark;
   font-family: "Segoe UI", system-ui, sans-serif;
   font-size: 14px;
   line-height: 1.5;
@@ -1757,13 +1759,28 @@ header {
 
 .model {
   max-width: 45%;
-  padding: 2px 4px;
+  padding: 2px 20px 2px 6px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: var(--bg);
+  /* Without the native look: WebKitGTK paints it with the GTK theme, white under a light one
+     even in dark mode. The arrow, then, is drawn here. */
+  appearance: none;
+  background-color: var(--bg);
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 11px) 50%, calc(100% - 6px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
   color: var(--fg);
   font: inherit;
   font-size: 12px;
+}
+
+/* High contrast drops background images, and with them the arrow: the native look comes back. */
+@media (forced-colors: active) {
+  .model {
+    appearance: auto;
+  }
 }
 
 .close,
