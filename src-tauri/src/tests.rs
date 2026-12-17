@@ -754,3 +754,30 @@ fn real_tesseract_reads_text_and_code_from_an_image() {
     assert!(text.contains("TypeError"), "{text}");
     assert!(text.contains("fetchUser(id)"), "{text}");
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_names_the_keys_the_desktop_accepted() {
+    // GNOME, in Spanish.
+    assert_eq!(linux::shortcut_label("Pulse <Alt>x").as_deref(), Some("Alt+X"));
+    assert_eq!(linux::shortcut_label("Pulse <Shift><Super>z").as_deref(), Some("Shift+Super+Z"));
+    // Anything else is shown as the desktop says it.
+    assert_eq!(linux::shortcut_label("Meta+Shift+Z").as_deref(), Some("Meta+Shift+Z"));
+    // A shortcut the user left without a key has none.
+    assert_eq!(linux::shortcut_label(" "), None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_launcher_gives_the_identity_and_stays_out_of_the_menu() {
+    let entry = linux::desktop_entry("/home/ana/Mis apps/Xplainer.AppImage");
+    assert!(entry.contains("Exec=\"/home/ana/Mis apps/Xplainer.AppImage\"\n"), "{entry}");
+    assert!(entry.contains("NoDisplay=true"));
+    // The Exec key is unescaped as a string first (`\\` is one backslash) and then unquoted, so a
+    // reserved character takes two backslashes and a backslash four. "%" stays single, which GLib
+    // accepts: doubled, it looks for a program named "100%%".
+    let exec = |program| linux::desktop_entry(program).lines().find(|line| line.starts_with("Exec")).map(str::to_string);
+    assert_eq!(exec("/opt/a$b").as_deref(), Some(r#"Exec="/opt/a\\$b""#));
+    assert_eq!(exec("/opt/a\\b").as_deref(), Some(r#"Exec="/opt/a\\\\b""#));
+    assert_eq!(exec("/opt/100%/x").as_deref(), Some(r#"Exec="/opt/100%/x""#));
+}

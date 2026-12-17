@@ -60,7 +60,7 @@ To start it with Windows, right-click the tray icon and tick **Iniciar con Windo
 ### Linux (beta)
 
 > [!WARNING]
-> Linux support is new and has only been tested in WSLg, not yet on a full GNOME or KDE desktop. If something doesn't work, please [open an issue](https://github.com/Juaigles/Xplainer/issues) with your distribution, desktop and session type (X11 or Wayland).
+> Linux support is new. It has been tested on Fedora 45 with GNOME on Wayland and in WSLg, not yet on KDE. If something doesn't work, please [open an issue](https://github.com/Juaigles/Xplainer/issues) with your distribution, desktop and session type (X11 or Wayland).
 
 Everything works on Linux: explain the selection, follow-up questions, the three AIs, notes, history, the window context and snipping with OCR. The OCR needs Tesseract (`sudo dnf install tesseract tesseract-langpack-spa` on Fedora, `sudo apt install tesseract-ocr tesseract-ocr-spa` on Ubuntu); without it a snip can still be explained as an image.
 
@@ -71,7 +71,8 @@ Everything works on Linux: explain the selection, follow-up questions, the three
 How you trigger it depends on your desktop session:
 
 - **X11:** select some text and press <kbd>Alt</kbd>+<kbd>X</kbd>, as on Windows. <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> opens your desktop's screenshot tool to snip text that cannot be selected.
-- **Wayland** (the default on recent Ubuntu and Fedora): apps cannot register global shortcuts there. Open your desktop's keyboard settings, add a custom shortcut (for example <kbd>Alt</kbd>+<kbd>X</kbd>) and make it run `xplainer --explain` (with the AppImage, the AppImage's path followed by `--explain`). If Xplainer is not running, the shortcut starts it and explains the selection. Bind another one to `xplainer --snip` to snip the screen.
+- **Wayland** (the default on recent Ubuntu and Fedora): the first time Xplainer starts, your desktop asks you to accept its two shortcuts, <kbd>Alt</kbd>+<kbd>X</kbd> and <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>. You can change the keys in that dialog. This needs GNOME 48 or later, or KDE Plasma.
+  - On an older desktop, open its keyboard settings, add a custom shortcut and make it run `xplainer --explain` (with the AppImage, the AppImage's path followed by `--explain`). If Xplainer is not running, the shortcut starts it and explains the selection. Bind another one to `xplainer --snip` to snip the screen.
 
 To start it with your session, tick **Iniciar con la sesión** in the tray menu.
 
@@ -144,7 +145,7 @@ Close the installed Xplainer before running a development build: both use the sa
 ## Known limitations
 
 - On Linux:
-  - On Wayland there is no built-in shortcut: you bind `xplainer --explain` yourself, and the popup may not open next to the cursor.
+  - On Wayland the popup may not open next to the cursor, and on desktops older than GNOME 48 you bind `xplainer --explain` yourself.
   - The window context and the exact selection only come from apps that publish their accessibility tree. GTK and Qt apps do. Chrome, Firefox and Electron apps (VS Code) only when the desktop's accessibility is on (`gsettings set org.gnome.desktop.interface toolkit-accessibility true`, then restart the browser), which makes them use more memory. Xplainer never turns it on for you.
   - Without that, on X11 Xplainer uses the primary selection, which may be an older selection; on GNOME Wayland it may get no text and the popup opens empty for you to type. When an app does say that nothing is selected, the primary selection is never sent.
   - The history's exclusion list needs the window title, which also comes from the accessibility bus.

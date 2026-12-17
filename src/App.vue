@@ -1332,6 +1332,7 @@ function onKeydown(event: KeyboardEvent) {
 let unlistenExplain: UnlistenFn | undefined;
 let unlistenDeeper: UnlistenFn | undefined;
 let unlistenSnipFailed: UnlistenFn | undefined;
+let unlistenShortcuts: UnlistenFn | undefined;
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
@@ -1345,6 +1346,8 @@ onMounted(async () => {
   // Now Rust may explain the selection that opened the app (`xplainer --explain` with the app
   // closed): an event sent before this point would be lost.
   void invoke("listening").catch(() => {});
+  // On Wayland the desktop confirms the keys later, after asking the user once.
+  unlistenShortcuts = await listen<Shortcuts>("shortcuts-changed", (event) => (shortcuts.value = event.payload));
   void invoke<Shortcuts | null>("shortcuts")
     .then((found) => {
       if (found) shortcuts.value = found;
@@ -1369,6 +1372,7 @@ onUnmounted(() => {
   unlistenExplain?.();
   unlistenDeeper?.();
   unlistenSnipFailed?.();
+  unlistenShortcuts?.();
 });
 </script>
 

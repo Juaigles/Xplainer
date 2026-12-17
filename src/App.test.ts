@@ -686,6 +686,18 @@ describe("explaining", () => {
     expect(hint).not.toContain("Win+Shift+Z");
   });
 
+  it("names the keys the desktop confirms later, on Wayland", async () => {
+    backend.shortcuts = { explain: null, snip: null };
+    const app = await open();
+    await flushPromises();
+    await emit("shortcuts-changed", { explain: "Alt+X", snip: "Shift+Super+Z" });
+    await flushPromises();
+    const hint = app.find(".body .notice").text();
+    expect(hint).toContain("pulsa Alt+X");
+    expect(hint).toContain("pulsa Shift+Super+Z");
+    expect(hint).not.toContain("xplainer --explain");
+  });
+
   it("explains the selection that opened the app (xplainer --explain with the app closed)", async () => {
     backend.explainOnStart = "handshake";
     const app = await open();

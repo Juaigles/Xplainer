@@ -43,7 +43,8 @@ zbus = "5"
 # Already in Tauri's tree on Linux: killing a process group, and an error dialog.
 libc = "0.2"
 gtk = "0.18"
-ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screenshot"] }
+ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screenshot", "global_shortcuts"] }
+futures-util = { version = "0.3", default-features = false }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

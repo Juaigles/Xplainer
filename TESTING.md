@@ -148,11 +148,17 @@ Los tests de Rust se pasan en Linux con `cargo test`; los marcados `#[cfg(window
 - **GR7.** El recorte de Windows llega con su imagen. Sin probar en Windows; compilado con `cargo check --target x86_64-pc-windows-msvc`.
 
 ### 17 · Recorte con OCR en Linux
-- **RL1.** Super+Shift+Z en X11, o `xplainer --snip` en Wayland (también con la app cerrada), abre el diálogo de captura del escritorio; al cancelarlo no pasa nada.
+- **RL1.** Super+Shift+Z, o `xplainer --snip` (también con la app cerrada), abre el diálogo de captura del escritorio; al cancelarlo no pasa nada.
 - **RL2.** La captura llega al recuadro con su texto y su imagen, y el fichero que deja el portal se borra. Comprobado a mano en Fedora 45 con GNOME.
 - **RL3.** La ruta sale de la URI del portal, con sus escapes (`%C3%A1`), y solo si es un fichero local. Test: "linux_snip_path_comes_from_the_portal_uri".
 - **RL4.** Tesseract lee en español e inglés si están instalados, y el texto y el código de la imagen de prueba. Tests: "linux_ocr_uses_spanish_and_english_when_installed" y el ignorado "real_tesseract_reads_text_and_code_from_an_image".
-- **RL5.** En Wayland la ayuda del recuadro nombra `xplainer --snip`. Test de frontend: "on Wayland names no shortcut it lacks and says how to bind one".
+- **RL5.** En Wayland sin portal de atajos, la ayuda del recuadro nombra `xplainer --snip`. Test de frontend: "on Wayland names no shortcut it lacks and says how to bind one".
+
+### 18 · Atajos globales en Wayland
+- **AW1.** En Wayland, Alt+X y Super+Shift+Z se piden al portal `GlobalShortcuts`; el escritorio enseña su diálogo la primera vez y después abren el recuadro. Comprobado a mano en Fedora 45 con GNOME 51.
+- **AW2.** El recuadro y la bandeja nombran las teclas que el usuario aceptó en el diálogo. Tests: "linux_names_the_keys_the_desktop_accepted" y, en el frontend, "names the keys the desktop confirms later, on Wayland".
+- **AW3.** Sin el lanzador `com.kiook.xplainer.desktop` el escritorio no registra la app; Xplainer escribe uno que no aparece en el menú y cuyo `Exec` va entre comillas. Test: "linux_launcher_gives_the_identity_and_stays_out_of_the_menu".
+- **AW4.** Si el portal falla, la app sigue funcionando con `xplainer --explain`. Sin probar en un escritorio sin el portal.
 
 ## Prueba de humo del ejecutable final
 

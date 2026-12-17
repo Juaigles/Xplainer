@@ -254,3 +254,120 @@ pub(crate) fn ocr_languages(list: &str) -> Option<String> {
     let wanted: Vec<&str> = ["spa", "eng"].into_iter().filter(|language| installed.contains(language)).collect();
     (!wanted.is_empty()).then(|| wanted.join("+"))
 }
+
+/// The app's identifier, which the desktop needs to know who asks for global shortcuts.
+const APP_ID: &str = "com.kiook.xplainer";
+
+/// Global shortcuts on Wayland through the GlobalShortcuts portal (GNOME 48+, KDE): the desktop
+/// asks the user once to accept them and then sends each press, by id, to `pressed`. Returns
+/// the keys the user accepted, as the desktop names them, while it keeps listening.
+pub async fn bind_shortcuts(
+    shortcuts: &[(&str, &str, &str)],
+    pressed: impl Fn(&str) + Send + 'static,
+    changed: impl Fn(Vec<(String, String)>) + Send + 'static,
+) -> Result<Vec<(String, String)>, String> {
+    use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+    use futures_util::StreamExt;
+    // An app outside Flatpak tells the portal who it is, before any other call; the desktop only
+    // believes an identifier with its launcher installed.
+    // Without it the desktop may still know the app (a portal older than 1.19 has no registry).
+    let registered = match ensure_desktop_file() {
+        Ok(()) => match APP_ID.parse() {
+            Ok(app_id) => ashpd::register_host_app(app_id).await.map_err(|error| format!("{error}")),
+            Err(error) => Err(format!("{error}")),
+        },
+        Err(error) => Err(error),
+    };
+    if let Err(error) = registered {
+        eprintln!("El escritorio no registró la app: {error}");
+    }
+    let portal = GlobalShortcuts::new().await.map_err(|error| format!("{error}"))?;
+    let session = portal.create_session(Default::default()).await.map_err(|error| format!("{error}"))?;
+    let wanted: Vec<NewShortcut> = shortcuts
+        .iter()
+        .map(|(id, description, trigger)| NewShortcut::new(*id, *description).preferred_trigger(*trigger))
+        .collect();
+    let bound = portal
+        .bind_shortcuts(&session, &wanted, None, Default::default())
+        .await
+        .and_then(|request| request.response())
+        .map_err(|error| format!("{error}"))?;
+    let keys = labels(bound.shortcuts());
+    let mut presses = portal.receive_activated().await.map_err(|error| format!("{error}"))?;
+    let mut changes = portal.receive_shortcuts_changed().await.map_err(|error| format!("{error}"))?;
+    tauri::async_runtime::spawn(async move {
+        while let Some(change) = changes.next().await {
+            changed(labels(change.shortcuts()));
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        // The session lives as long as this task: closing it would unbind the shortcuts.
+        let _session = session;
+        while let Some(press) = presses.next().await {
+            pressed(press.shortcut_id());
+        }
+    });
+    Ok(keys)
+}
+
+/// Each shortcut's id and its key, leaving out the ones without a key.
+fn labels(shortcuts: &[ashpd::desktop::global_shortcuts::Shortcut]) -> Vec<(String, String)> {
+    shortcuts
+        .iter()
+        .filter_map(|shortcut| Some((shortcut.id().to_string(), shortcut_label(shortcut.trigger_description())?)))
+        .collect()
+}
+
+/// The key as the popup shows it, from the desktop's description: GNOME says "Pulse <Alt>x".
+/// `None` when the user left the shortcut without a key.
+pub(crate) fn shortcut_label(description: &str) -> Option<String> {
+    let keys = description.split_whitespace().last()?;
+    if !keys.starts_with('<') {
+        return Some(description.trim().to_string());
+    }
+    let mut parts: Vec<String> = keys.split('>').filter_map(|part| part.strip_prefix('<')).map(str::to_string).collect();
+    parts.push(keys.rsplit('>').next().unwrap_or_default().to_uppercase());
+    Some(parts.join("+"))
+}
+
+/// Writes a hidden launcher with the app's identifier when the system has none: Tauri's packages
+/// name theirs after the product (`Xplainer.desktop`), and the AppImage and dev builds have none.
+/// It is rewritten when it points elsewhere (the AppImage moved): the desktop rejects a launcher
+/// whose program is missing.
+fn ensure_desktop_file() -> Result<(), String> {
+    let name = format!("applications/{APP_ID}.desktop");
+    let home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or("Sin carpeta personal.")?;
+    let system = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    if system.split(':').map(PathBuf::from).any(|dir| dir.join(&name).is_file()) {
+        return Ok(());
+    }
+    // From an AppImage, the program to run is the AppImage, not its mounted copy.
+    let program = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).ok_or("Sin ejecutable.")?;
+    let entry = desktop_entry(&program.to_string_lossy());
+    let file = home.join(&name);
+    if fs::read_to_string(&file).is_ok_and(|current| current == entry) {
+        return Ok(());
+    }
+    fs::create_dir_all(file.parent().unwrap()).map_err(|error| error.to_string())?;
+    fs::write(&file, entry).map_err(|error| error.to_string())
+}
+
+/// A launcher that stays out of the menu (Tauri's own one is there): only the identity counts.
+pub(crate) fn desktop_entry(program: &str) -> String {
+    // The Exec key is unescaped as a string first and then unquoted: inside double quotes these
+    // four characters take a backslash, written as two (a backslash itself, as four). "%" stays
+    // single: the spec doubles it, but GLib then looks for "100%%" and rejects the launcher, and
+    // the launcher only gives the identity (checked with GLib on Fedora 45).
+    let quoted: String = program
+        .chars()
+        .map(|c| match c {
+            '"' | '`' | '$' => format!("\\\\{c}"),
+            '\\' => "\\\\\\\\".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    format!("[Desktop Entry]\nType=Application\nName=Xplainer\nComment=Explica el texto seleccionado\nExec=\"{quoted}\"\nIcon=xplainer\nNoDisplay=true\n")
+}

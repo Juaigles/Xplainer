@@ -1459,31 +1459,45 @@ fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
     }
 }
 
-/// A global shortcut's key, or `None` on Wayland, which lets no app register one: there the user
-/// binds `xplainer --explain` or `--snip` to one in their desktop's settings.
-fn key(name: &'static str) -> Option<&'static str> {
+/// On Wayland no app may register a global shortcut itself: the GlobalShortcuts portal asks the
+/// desktop for them, and this keeps the keys the user accepted (by id: "explain", "snip").
+#[cfg(target_os = "linux")]
+static PORTAL_KEYS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn uses_portal() -> bool {
     #[cfg(target_os = "linux")]
-    if linux::is_wayland() {
-        return None;
+    return linux::is_wayland();
+    #[cfg(windows)]
+    false
+}
+
+/// The key bound to a shortcut: on Wayland the one accepted through the portal, if any (without
+/// it, the user binds `xplainer --explain` or `--snip` in their desktop's settings).
+fn key(id: &str, name: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if uses_portal() {
+        let keys = PORTAL_KEYS.lock().unwrap();
+        return keys.iter().find(|(bound, _)| bound == id).map(|(_, key)| key.clone());
     }
-    Some(name)
+    let _ = id;
+    Some(name.to_string())
 }
 
 /// The key that snips.
-fn snip_key() -> Option<&'static str> {
-    key(SNIP_SHORTCUT_NAME)
+fn snip_key() -> Option<String> {
+    key("snip", SNIP_SHORTCUT_NAME)
 }
 
 /// The key that explains a selection.
-fn explain_key() -> Option<&'static str> {
-    key(SHORTCUT_NAME)
+fn explain_key() -> Option<String> {
+    key("explain", SHORTCUT_NAME)
 }
 
 /// The shortcuts this computer has, for the popup's hints.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Shortcuts {
-    explain: Option<&'static str>,
-    snip: Option<&'static str>,
+    explain: Option<String>,
+    snip: Option<String>,
 }
 
 #[tauri::command]
@@ -1501,6 +1515,47 @@ fn tray_tooltip() -> String {
         None => format!(", o recórtalo con «xplainer {SNIP_ARG}»"),
     };
     format!("Xplainer: selecciona un texto y {how}{snip}")
+}
+
+/// Asks the desktop for Alt+X and Super+Shift+Z through the GlobalShortcuts portal. The first
+/// time it shows its own dialog to accept them; then the popup and the tray name the keys the
+/// user chose. Without the portal (an older desktop), `xplainer --explain` still works.
+#[cfg(target_os = "linux")]
+fn bind_portal_shortcuts(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let presses = app.clone();
+        let changes = app.clone();
+        let wanted = [
+            ("explain", "Explicar la selección", "ALT+x"),
+            ("snip", "Recortar la pantalla y explicar su texto", "LOGO+SHIFT+z"),
+        ];
+        let bound = linux::bind_shortcuts(
+            &wanted,
+            move |id| match id {
+                "explain" => explain_in_background(&presses),
+                "snip" => snip_in_background(&presses),
+                _ => {}
+            },
+            // The user changed them later, in the desktop's settings.
+            move |keys| show_portal_keys(&changes, keys),
+        )
+        .await;
+        match bound {
+            Ok(keys) => show_portal_keys(&app, keys),
+            Err(error) => eprintln!("Sin atajos globales del escritorio: {error}"),
+        }
+    });
+}
+
+/// The popup and the tray name the keys the desktop has bound.
+#[cfg(target_os = "linux")]
+fn show_portal_keys(app: &AppHandle, keys: Vec<(String, String)>) {
+    *PORTAL_KEYS.lock().unwrap() = keys;
+    let _ = app.emit("shortcuts-changed", shortcuts());
+    if let Some(tray) = app.tray_by_id("tray") {
+        let _ = tray.set_tooltip(Some(tray_tooltip()));
+    }
 }
 
 /// Set when this copy was started by `xplainer --explain` (the desktop shortcut, with the app
@@ -1628,7 +1683,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            if explain_key().is_some() {
+            if !uses_portal() {
                 if let Err(error) = app.global_shortcut().register(shortcut) {
                     show_error(&format!(
                         "No se pudo registrar el atajo {SHORTCUT_NAME}. Puede que otra app lo esté usando.\n\n{error}"
@@ -1637,7 +1692,7 @@ pub fn run() {
                 }
             }
             // Not essential: without it, Alt+X still works.
-            if snip_key().is_some() {
+            if !uses_portal() {
                 if let Err(error) = app.global_shortcut().register(snip_shortcut) {
                 show_error(&format!(
                     "No se pudo registrar el atajo {SNIP_SHORTCUT_NAME} para explicar el texto de un recorte. Puede que otra app lo esté usando; {SHORTCUT_NAME} sigue funcionando.\n\n{error}"
@@ -1656,7 +1711,11 @@ pub fn run() {
             )?;
             let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&autostart, &quit])?;
-            TrayIconBuilder::new()
+            #[cfg(target_os = "linux")]
+            if uses_portal() {
+                bind_portal_shortcuts(app.handle());
+            }
+            TrayIconBuilder::with_id("tray")
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip(tray_tooltip())
                 .menu(&menu)

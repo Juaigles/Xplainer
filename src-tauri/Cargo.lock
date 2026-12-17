@@ -5274,6 +5274,7 @@ dependencies = [
  "ashpd",
  "atspi",
  "base64 0.23.1",
+ "futures-util",
  "gtk",
  "image",
  "libc",
