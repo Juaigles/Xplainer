@@ -46,11 +46,26 @@ Xplainer stays out of the way in the tray. Select the text, press <kbd>Alt</kbd>
 - **Your models, no API bills.** Use Claude or ChatGPT through the subscription you already have, or a free model that runs on your computer with Ollama.
 - **Guided first run.** The first time, Xplainer asks which AI to use and shows what each one still needs: sign in to Claude or ChatGPT with their own login window, or install Ollama (on Windows, with one click through winget) and download a free model sized for your RAM. From then on it just uses your choice; change it in ⚙ → *Elegir otra IA*.
 
+## Supported systems
+
+Windows is the most complete. Linux works but depends on the desktop, and macOS is not supported yet.
+
+| | Windows 10/11 | Fedora (GNOME 48+) | Ubuntu 25.04+ (GNOME 48+) | Ubuntu 22.04 / 24.04 | KDE Plasma | macOS |
+|---|---|---|---|---|---|---|
+| Explain the selection with <kbd>Alt</kbd>+<kbd>X</kbd> | Yes | Yes | Yes | You bind `xplainer --explain` yourself | Yes | No |
+| Snip and read its text (OCR) | Yes, Windows OCR | Yes, with Tesseract | Yes, with Tesseract | Yes, binding `xplainer --snip` | Yes, with Tesseract | No |
+| Window context and exact selection | Yes | Apps that publish their accessibility tree | Same as Fedora | Same as Fedora | Same as Fedora | No |
+| Tray icon (start with the session, quit) | Yes | Only with the AppIndicator extension | Yes | Yes | Yes | No |
+| Installer | `.exe` | `.rpm` or AppImage | `.deb` or AppImage | `.deb` or AppImage | Your distribution's package or AppImage | None |
+| Tested | On the owner's computer | By hand on Fedora 45, GNOME 51, Wayland | Not yet | Only in WSLg | Not yet | No |
+
+On Linux the shortcuts are bound through the desktop's GlobalShortcuts portal, which GNOME has since version 48: older GNOME versions need a custom shortcut. See [Known limitations](#known-limitations) for the details.
+
 ## Install
 
 ### Windows
 
-1. Download `Xplainer_0.3.0_x64-setup.exe` from the [latest release](https://github.com/Juaigles/Xplainer/releases/latest).
+1. Download `Xplainer_0.4.0_x64-setup.exe` from the [latest release](https://github.com/Juaigles/Xplainer/releases/latest).
 2. Run it. It installs for your user only, without admin rights.
 3. The installer is not code-signed yet, so Windows SmartScreen warns you the first time: click **More info → Run anyway**.
 4. Xplainer starts in the system tray. Select some text anywhere and press <kbd>Alt</kbd>+<kbd>X</kbd>. The first time, choose which AI explains.
@@ -64,8 +79,8 @@ To start it with Windows, right-click the tray icon and tick **Iniciar con Windo
 
 Everything works on Linux: explain the selection, follow-up questions, the three AIs, notes, history, the window context and snipping with OCR. The OCR needs Tesseract (`sudo dnf install tesseract tesseract-langpack-spa` on Fedora, `sudo apt install tesseract-ocr tesseract-ocr-spa` on Ubuntu); without it a snip can still be explained as an image.
 
-1. Download the `.deb` (Debian, Ubuntu and derivatives) or the `.AppImage` (most other distributions) from the [latest release](https://github.com/Juaigles/Xplainer/releases/latest). Both need glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer.
-2. Install the `.deb` with `sudo apt install ./Xplainer_0.3.0_amd64.deb`, or make the AppImage executable (`chmod +x`) and run it.
+1. Download the `.deb` (Debian, Ubuntu and derivatives), the `.rpm` (Fedora and derivatives) or the `.AppImage` (most other distributions) from the [latest release](https://github.com/Juaigles/Xplainer/releases/latest). They need glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer.
+2. Install the `.deb` with `sudo apt install ./Xplainer_0.4.0_amd64.deb`, the `.rpm` with `sudo dnf install ./Xplainer-0.4.0-1.x86_64.rpm`, or make the AppImage executable (`chmod +x`) and run it.
 3. Xplainer starts in the system tray. GNOME needs the *AppIndicator* extension to show tray icons.
 
 How you trigger it depends on your desktop session:
@@ -158,7 +173,8 @@ Close the installed Xplainer before running a development build: both use the sa
 ## Roadmap
 
 - Automatic updates from GitHub Releases.
-- Linux tested on a KDE desktop.
+- Linux tested on a KDE desktop and on a real Ubuntu.
+- macOS support.
 - [opencode](https://opencode.ai) as another AI option.
 - ChatGPT through the official *Sign in with ChatGPT*, without installing Codex.
 

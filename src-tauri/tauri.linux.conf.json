@@ -1,6 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "targets": ["deb", "appimage"]
+    "targets": ["deb", "rpm", "appimage"],
+    "linux": {
+      "rpm": {
+        "recommends": ["tesseract", "tesseract-langpack-spa"]
+      }
+    }
   }
 }
